@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import { persistSharedJsonWithCas } from '../utils/sharedJsonConcurrency';
+
+export type SharedJsonPersistence = {
+  status: 'idle' | 'saving' | 'saved' | 'error';
+  error: string | null;
+  localDraftSaved: boolean;
+  retry: () => void;
+  flush: () => Promise<void>;
+};
 
 type Options = {
+  optimisticConcurrency?: boolean;
   userId?: string;
   initializeIfMissing?: boolean;
   pollIntervalMs?: number;
@@ -123,8 +133,9 @@ function safeReadLocal<T>(cacheKey: string): T | undefined {
 function safeWriteLocal<T>(cacheKey: string, value: T) {
   try {
     window.localStorage.setItem(cacheKey, JSON.stringify(value));
+    return true;
   } catch {
-    // noop
+    return false;
   }
 }
 
@@ -482,9 +493,10 @@ export function useSharedJsonState<T>(
   key: string,
   fallbackValue: T,
   options: Options = {},
-): [T, React.Dispatch<React.SetStateAction<T>>, boolean] {
+): [T, React.Dispatch<React.SetStateAction<T>>, boolean, SharedJsonPersistence] {
   const {
     userId,
+    optimisticConcurrency = false,
     initializeIfMissing = true,
     pollIntervalMs = DEFAULT_SHARED_JSON_POLL_MS,
     protectFromEmptyOverwrite = false,
@@ -498,6 +510,11 @@ export function useSharedJsonState<T>(
   } = options;
   const [value, setValue] = useState<T>(fallbackValue);
   const [loading, setLoading] = useState(true);
+  const [saveStatus, setSaveStatus] = useState<SharedJsonPersistence['status']>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [localDraftSaved, setLocalDraftSaved] = useState(false);
+  const saveErrorRef = useRef<string | null>(null);
+  const pendingCacheKey = `shared_json_state_pending:${key}`;
   const valueRef = useRef<T>(fallbackValue);
   const fallbackRef = useRef<T>(fallbackValue);
   const mergeStrategyRef = useRef<typeof mergeStrategy>(mergeStrategy);
@@ -512,10 +529,6 @@ export function useSharedJsonState<T>(
   const retryAttemptRef = useRef(0);
   const retryVersionRef = useRef(0);
   const lastRefreshAtRef = useRef(0);
-
-  useEffect(() => {
-    valueRef.current = value;
-  }, [value]);
 
   useEffect(() => {
     fallbackRef.current = fallbackValue;
@@ -533,7 +546,15 @@ export function useSharedJsonState<T>(
     async (next: T): Promise<T> => {
       let payloadToStore = next;
       let previousRemotePayload: T | undefined;
-      if (mergeBeforePersist) {
+      if (optimisticConcurrency) {
+        const result = await withTimeout(
+          persistSharedJsonWithCas(supabase, key, next, (remote, local) => (mergeStrategyRef.current || defaultMergeRemoteLocal)(remote, local), userId),
+          60000,
+          `shared_json_state guarded save ${key}`,
+        );
+        payloadToStore = result.stored;
+        previousRemotePayload = result.previous;
+      } else if (mergeBeforePersist) {
         try {
           const { data, error } = await withTimeout<{ data: any; error: any }>(
             supabase
@@ -564,18 +585,6 @@ export function useSharedJsonState<T>(
         if (isUseful && !isUseful(payload)) return;
         const historyKey = sharedJsonHistoryKeyFor(key);
         try {
-          const { data } = await withTimeout<{ data: any; error: any }>(
-            supabase
-              .from('shared_json_state')
-              .select('payload')
-              .eq('key', historyKey)
-              .maybeSingle(),
-            12000,
-            `shared_json_state history-read ${key}`,
-          );
-          const existing = Array.isArray(data?.payload?.snapshots)
-            ? (data.payload.snapshots as SharedJsonHistorySnapshot[])
-            : [];
           const snapshot: SharedJsonHistorySnapshot = {
             id: `${Date.now()}-${source}-${Math.random().toString(36).slice(2)}`,
             savedAt: new Date().toISOString(),
@@ -583,8 +592,10 @@ export function useSharedJsonState<T>(
             updatedBy: userId || null,
             payload,
           };
-          const seenPayloads = new Set<string>();
-          const snapshots = [snapshot, ...existing]
+          const mergeHistory = (remote: any) => {
+            const existing = Array.isArray(remote?.snapshots) ? remote.snapshots : [];
+            const seenPayloads = new Set<string>();
+            const snapshots = [snapshot, ...existing]
             .filter((item) => {
               const signature = historyPayloadSignature(item.payload);
               if (seenPayloads.has(signature)) return false;
@@ -592,6 +603,20 @@ export function useSharedJsonState<T>(
               return true;
             })
             .slice(0, Math.max(1, maxHistoryEntries));
+            return { snapshots };
+          };
+          if (optimisticConcurrency) {
+            await withTimeout(persistSharedJsonWithCas(
+              supabase, historyKey, { snapshots: [snapshot] }, mergeHistory, userId,
+            ), 30000, `shared_json_state guarded history ${key}`);
+            return;
+          }
+          const { data, error: readError } = await withTimeout<{ data: any; error: any }>(
+            supabase.from('shared_json_state').select('payload').eq('key', historyKey).maybeSingle(),
+            12000, `shared_json_state history-read ${key}`,
+          );
+          if (readError) throw readError;
+          const { snapshots } = mergeHistory(data?.payload);
           const { error } = await withTimeout<{ error: any }>(
             supabase
               .from('shared_json_state')
@@ -618,23 +643,25 @@ export function useSharedJsonState<T>(
         await persistHistory(previousRemotePayload, 'before_remote');
       }
 
-      const { error } = await withTimeout<{ error: any }>(
-        supabase
-          .from('shared_json_state')
-          .upsert(
-            {
-              key,
-              payload: payloadToStore as any,
-              updated_by: userId || null,
-            },
-            { onConflict: 'key' },
-          ),
-        15000,
-        `shared_json_state upsert ${key}`,
-      );
-      if (error) {
-        console.error(`[shared_json_state] upsert failed for key ${key}:`, error);
-        throw error;
+      if (!optimisticConcurrency) {
+        const { error } = await withTimeout<{ error: any }>(
+          supabase
+            .from('shared_json_state')
+            .upsert(
+              {
+                key,
+                payload: payloadToStore as any,
+                updated_by: userId || null,
+              },
+              { onConflict: 'key' },
+            ),
+          15000,
+          `shared_json_state upsert ${key}`,
+        );
+        if (error) {
+          console.error(`[shared_json_state] upsert failed for key ${key}:`, error);
+          throw error;
+        }
       }
 
       await persistHistory(payloadToStore, 'after_save');
@@ -663,13 +690,14 @@ export function useSharedJsonState<T>(
         if (backupError) {
           console.error(`[shared_json_state] backup upsert failed for key ${backupKey}:`, backupError);
         } else {
-          safeWriteLocal(localCacheKeyRef.current, payloadToStore);
+          if (!optimisticConcurrency) safeWriteLocal(localCacheKeyRef.current, payloadToStore);
         }
       }
       return payloadToStore;
     },
     [
       enableHistory,
+      optimisticConcurrency,
       key,
       maxHistoryEntries,
       mergeBeforePersist,
@@ -904,113 +932,154 @@ export function useSharedJsonState<T>(
 
   const setSharedValue = useCallback<React.Dispatch<React.SetStateAction<T>>>(
     (updater) => {
-      setValue((prev) => {
-        const previous = prev;
-        const next =
-          typeof updater === 'function'
-            ? (updater as (prevState: T) => T)(prev)
-            : updater;
-        valueRef.current = next;
-        if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
-          safeWriteLocal(localCacheKeyRef.current, next);
-        }
-        const writeVersion = ++writeVersionRef.current;
-        retryVersionRef.current = writeVersion;
-        retryAttemptRef.current = 0;
-        if (retryTimerRef.current != null) {
-          window.clearTimeout(retryTimerRef.current);
-          retryTimerRef.current = null;
-        }
-        persistQueueRef.current = trackSharedJsonWrite(
-          persistQueueRef.current
-            .catch(() => {
-              // keep queue alive after prior failures
-            })
-            .then(async () => {
-              const stored = await persist(next);
-              retryAttemptRef.current = 0;
-              lastPersistedVersionRef.current = Math.max(lastPersistedVersionRef.current, writeVersion);
+      const prev = valueRef.current;
+      const previous = prev;
+      const next =
+        typeof updater === 'function'
+          ? (updater as (prevState: T) => T)(prev)
+          : updater;
+      valueRef.current = next;
+      setValue(next);
+      setSaveStatus('saving');
+      setSaveError(null);
+      saveErrorRef.current = null;
+      const pendingMarked = !optimisticConcurrency || safeWriteLocal(pendingCacheKey, true);
+      if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
+        setLocalDraftSaved(safeWriteLocal(localCacheKeyRef.current, next) && pendingMarked);
+      }
+      const writeVersion = ++writeVersionRef.current;
+      retryVersionRef.current = writeVersion;
+      retryAttemptRef.current = 0;
+      if (retryTimerRef.current != null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      persistQueueRef.current = trackSharedJsonWrite(
+        persistQueueRef.current
+          .catch(() => {
+            // keep queue alive after prior failures
+          })
+          .then(async () => {
+            if (optimisticConcurrency && writeVersionRef.current !== writeVersion) return;
+            const stored = await persist(next);
+            retryAttemptRef.current = 0;
+            lastPersistedVersionRef.current = Math.max(lastPersistedVersionRef.current, writeVersion);
+            if (writeVersionRef.current !== writeVersion) return;
+            setSaveStatus('saved');
+            setSaveError(null);
+            saveErrorRef.current = null;
+            if (optimisticConcurrency) safeWriteLocal(pendingCacheKey, false);
+            if (stored === next) return;
+            valueRef.current = stored;
+            setValue(stored);
+            if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(stored)) {
+              safeWriteLocal(localCacheKeyRef.current, stored);
+            }
+          })
+          .catch((error) => {
+            console.error(`[shared_json_state] persist failed for key ${key}:`, error);
+            if (optimisticConcurrency) {
               if (writeVersionRef.current !== writeVersion) return;
-              if (stored === next) return;
-              valueRef.current = stored;
-              setValue(stored);
-              if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(stored)) {
-                safeWriteLocal(localCacheKeyRef.current, stored);
-              }
-            })
-            .catch((error) => {
-              console.error(`[shared_json_state] persist failed for key ${key}:`, error);
-              if (isTransientPersistError(error)) {
-                // Keep optimistic state to avoid "bouncing/disappearing" UI during temporary DB/network issues.
-                retryVersionRef.current = writeVersionRef.current;
-                const runRetry = () => {
-                  const retryVersion = retryVersionRef.current;
-                  const snapshot = valueRef.current;
-                  retryAttemptRef.current += 1;
-                  const attempt = retryAttemptRef.current;
-                  persistQueueRef.current = trackSharedJsonWrite(
-                    persistQueueRef.current
-                      .catch(() => {
-                        // keep queue alive after prior failures
-                      })
-                      .then(async () => {
-                        if (writeVersionRef.current !== retryVersion) {
-                          retryAttemptRef.current = 0;
-                          return;
-                        }
-                        const stored = await persist(snapshot);
+              const message = String(error?.message || 'No se pudo confirmar el guardado.');
+              saveErrorRef.current = message;
+              setSaveError(message);
+              setSaveStatus('error');
+              return; // Keep the durable local draft; never roll it back silently.
+            }
+            if (isTransientPersistError(error)) {
+              // Keep optimistic state to avoid "bouncing/disappearing" UI during temporary DB/network issues.
+              retryVersionRef.current = writeVersionRef.current;
+              const runRetry = () => {
+                const retryVersion = retryVersionRef.current;
+                const snapshot = valueRef.current;
+                retryAttemptRef.current += 1;
+                const attempt = retryAttemptRef.current;
+                persistQueueRef.current = trackSharedJsonWrite(
+                  persistQueueRef.current
+                    .catch(() => {
+                      // keep queue alive after prior failures
+                    })
+                    .then(async () => {
+                      if (writeVersionRef.current !== retryVersion) {
                         retryAttemptRef.current = 0;
-                        lastPersistedVersionRef.current = Math.max(lastPersistedVersionRef.current, retryVersion);
-                        if (writeVersionRef.current !== retryVersion) return;
-                        if (stored === snapshot) return;
-                        valueRef.current = stored;
-                        setValue(stored);
-                        if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(stored)) {
-                          safeWriteLocal(localCacheKeyRef.current, stored);
-                        }
-                      })
-                      .catch((retryError) => {
-                        console.error(`[shared_json_state] retry persist failed for key ${key}:`, retryError);
-                        if (writeVersionRef.current !== retryVersion) {
-                          retryAttemptRef.current = 0;
-                          return;
-                        }
-                        if (attempt >= 5) {
-                          retryAttemptRef.current = 0;
-                          return;
-                        }
-                        const backoffMs = Math.min(9000, 1200 * 2 ** (attempt - 1));
-                        retryTimerRef.current = window.setTimeout(() => {
-                          retryTimerRef.current = null;
-                          runRetry();
-                        }, backoffMs);
-                      }),
-                  );
-                };
-                if (retryTimerRef.current == null) {
-                  retryTimerRef.current = window.setTimeout(() => {
-                    retryTimerRef.current = null;
-                    runRetry();
-                  }, 1200);
-                }
-                return;
+                        return;
+                      }
+                      const stored = await persist(snapshot);
+                      retryAttemptRef.current = 0;
+                      lastPersistedVersionRef.current = Math.max(lastPersistedVersionRef.current, retryVersion);
+                      if (writeVersionRef.current !== retryVersion) return;
+                      if (stored === snapshot) return;
+                      valueRef.current = stored;
+                      setValue(stored);
+                      if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(stored)) {
+                        safeWriteLocal(localCacheKeyRef.current, stored);
+                      }
+                    })
+                    .catch((retryError) => {
+                      console.error(`[shared_json_state] retry persist failed for key ${key}:`, retryError);
+                      if (writeVersionRef.current !== retryVersion) {
+                        retryAttemptRef.current = 0;
+                        return;
+                      }
+                      if (attempt >= 5) {
+                        retryAttemptRef.current = 0;
+                        return;
+                      }
+                      const backoffMs = Math.min(9000, 1200 * 2 ** (attempt - 1));
+                      retryTimerRef.current = window.setTimeout(() => {
+                        retryTimerRef.current = null;
+                        runRetry();
+                      }, backoffMs);
+                    }),
+                );
+              };
+              if (retryTimerRef.current == null) {
+                retryTimerRef.current = window.setTimeout(() => {
+                  retryTimerRef.current = null;
+                  runRetry();
+                }, 1200);
               }
-              if (writeVersionRef.current !== writeVersion) return;
-              setValue((current) => {
-                if (current !== next) return current;
-                valueRef.current = previous;
-                if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(previous)) {
-                  safeWriteLocal(localCacheKeyRef.current, previous);
-                }
-                return previous;
-              });
-            }),
-        );
-        return next;
-      });
+              return;
+            }
+            if (writeVersionRef.current !== writeVersion) return;
+            setValue((current) => {
+              if (current !== next) return current;
+              valueRef.current = previous;
+              if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(previous)) {
+                safeWriteLocal(localCacheKeyRef.current, previous);
+              }
+              return previous;
+            });
+          }),
+      );
     },
-    [key, persist, protectFromEmptyOverwrite],
+    [key, persist, protectFromEmptyOverwrite, preferRemoteSnapshot, optimisticConcurrency, pendingCacheKey],
   );
 
-  return [value, setSharedValue, loading];
+  // A failed save remains recoverable after reload or loss of connectivity.
+  useEffect(() => {
+    if (!optimisticConcurrency) return;
+    const retryPending = () => {
+      if (safeReadLocal<boolean>(pendingCacheKey)) {
+        const draft = safeReadLocal<T>(localCacheKeyRef.current);
+        if (draft !== undefined) setSharedValue(draft);
+      }
+    };
+    retryPending();
+    window.addEventListener('online', retryPending);
+    return () => window.removeEventListener('online', retryPending);
+  }, [optimisticConcurrency, pendingCacheKey, setSharedValue]);
+
+  const flush = useCallback(async () => {
+    let queue: Promise<void>;
+    do {
+      queue = persistQueueRef.current;
+      await queue;
+    } while (queue !== persistQueueRef.current);
+    if (saveErrorRef.current || writeVersionRef.current > lastPersistedVersionRef.current) {
+      throw new Error(saveErrorRef.current || 'El guardado sigue pendiente.');
+    }
+  }, []);
+
+  return [value, setSharedValue, loading, { status: saveStatus, error: saveError, localDraftSaved, retry: () => setSharedValue(valueRef.current), flush }];
 }

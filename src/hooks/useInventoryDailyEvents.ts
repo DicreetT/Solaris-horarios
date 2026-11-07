@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { mergeInventoryDailyStates, stampInventoryDailyChanges } from '../utils/inventoryDailyMerge';
 import { USERS } from '../constants';
 import { useSharedJsonState } from './useSharedJsonState';
 import { InventoryMovementRow, useInventoryMovementsDB } from './useInventoryMovementsDB';
@@ -38,6 +39,9 @@ export type InventoryDailyManualStockRow = {
 
 export type InventoryDailySimpleRow = {
   id: string;
+  concepto?: string;
+  detalle?: string;
+  responsable?: string;
   producto?: string;
   lote?: string;
   cantidad?: string;
@@ -190,12 +194,6 @@ const dateFromDateKey = (value: unknown): Date | null => {
   const date = new Date(year, month - 1, day);
   return Number.isNaN(date.getTime()) ? null : date;
 };
-const timestampMs = (value: unknown) => {
-  const text = clean(value);
-  if (!text) return 0;
-  const parsed = new Date(text).getTime();
-  return Number.isFinite(parsed) ? parsed : 0;
-};
 const monthEndFromDateKey = (dateKey: string) => {
   const date = dateFromDateKey(dateKey);
   if (!date) return null;
@@ -245,6 +243,7 @@ const normalizeReviews = (value: unknown): Record<InventoryDailyReviewerKey, Inv
 
 const normalizeSimpleRows = (rows: unknown): InventoryDailySimpleRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
+    ...row,
     id: clean(row?.id) || uid(`row_${index}`),
     producto: clean(row?.producto),
     lote: clean(row?.lote),
@@ -258,6 +257,7 @@ const normalizeSimpleRows = (rows: unknown): InventoryDailySimpleRow[] => (
 
 const normalizeClientRows = (rows: unknown): InventoryDailyClientRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
+    ...row,
     id: clean(row?.id) || uid(`client_${index}`),
     cliente: clean(row?.cliente),
     pedidos: clean(row?.pedidos),
@@ -268,6 +268,7 @@ const normalizeClientRows = (rows: unknown): InventoryDailyClientRow[] => (
 
 const normalizeStockRows = (rows: unknown): InventoryDailyManualStockRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
+    ...row,
     id: clean(row?.id) || uid(`stock_${index}`),
     producto: clean(row?.producto),
     lote: clean(row?.lote),
@@ -296,6 +297,7 @@ export const normalizeInventoryDailyState = (value: unknown): InventoryDailyStat
         ? report.manualTables
         : {};
       return {
+        ...report,
         id: clean(report?.id) || uid('ctrl'),
         dateKey: clean(report?.dateKey),
         eventId: Number.isFinite(Number(report?.eventId)) ? Number(report.eventId) : undefined,
@@ -310,6 +312,7 @@ export const normalizeInventoryDailyState = (value: unknown): InventoryDailyStat
         notes: clean(report?.notes),
         manualSections: report?.manualSections && typeof report.manualSections === 'object' ? report.manualSections : {},
         manualTables: {
+          ...manualTables,
           shipments: normalizeSimpleRows(manualTables.shipments),
           clients: normalizeClientRows(manualTables.clients),
           transfers: normalizeSimpleRows(manualTables.transfers),
@@ -337,107 +340,6 @@ export const normalizeInventoryDailyState = (value: unknown): InventoryDailyStat
     .sort((a: InventoryDailyReport, b: InventoryDailyReport) => b.dateKey.localeCompare(a.dateKey));
 
   return { reports, deletedReportIds, deletedEventIds };
-};
-
-const mergeReview = (remote: InventoryDailyReview, local: InventoryDailyReview): InventoryDailyReview => {
-  const remoteTs = timestampMs(remote.reviewedAt);
-  const localTs = timestampMs(local.reviewedAt);
-  return localTs >= remoteTs ? { ...remote, ...local } : { ...local, ...remote };
-};
-
-const mergeReviews = (
-  remote?: InventoryDailyReport['reviews'],
-  local?: InventoryDailyReport['reviews'],
-): Record<InventoryDailyReviewerKey, InventoryDailyReview> => {
-  const remoteReviews = normalizeReviews(remote);
-  const localReviews = normalizeReviews(local);
-  const merged = createDefaultReviews();
-  REVIEWER_CONFIG.forEach((reviewer) => {
-    merged[reviewer.key] = mergeReview(remoteReviews[reviewer.key], localReviews[reviewer.key]);
-  });
-  return merged;
-};
-
-const reportVersionMs = (report: InventoryDailyReport) => Math.max(
-  timestampMs(report.updatedAt),
-  timestampMs(report.savedAt),
-  timestampMs(report.createdAt),
-);
-
-const mergeInventoryDailyReport = (
-  remote: InventoryDailyReport,
-  local: InventoryDailyReport,
-): InventoryDailyReport => {
-  const localIsNewer = reportVersionMs(local) >= reportVersionMs(remote);
-  const base = localIsNewer ? remote : local;
-  const incoming = localIsNewer ? local : remote;
-  return {
-    ...base,
-    ...incoming,
-    manualSections: {
-      ...(base.manualSections || {}),
-      ...(incoming.manualSections || {}),
-    },
-    manualTables: {
-      ...(base.manualTables || {}),
-      ...(incoming.manualTables || {}),
-    },
-    snapshot: {
-      ...(base.snapshot || {}),
-      ...(incoming.snapshot || {}),
-    },
-    rows: {
-      ...(base.rows || {}),
-      ...(incoming.rows || {}),
-    },
-    checks: {
-      ...(base.checks || { shipments: false, assemblies: false, stock: false }),
-      ...(incoming.checks || {}),
-    },
-    reviews: mergeReviews(remote.reviews, local.reviews),
-  };
-};
-
-const inventoryReportMergeKey = (report: InventoryDailyReport) => (
-  clean(report.id) || clean(report.eventId) || clean(report.dateKey)
-);
-
-const mergeInventoryDailyStates = (remoteValue: unknown, localValue: unknown): InventoryDailyState => {
-  const remote = normalizeInventoryDailyState(remoteValue);
-  const local = normalizeInventoryDailyState(localValue);
-  const deletedReportIds = Array.from(new Set([
-    ...(remote.deletedReportIds || []),
-    ...(local.deletedReportIds || []),
-  ].map(clean).filter(Boolean)));
-  const deletedEventIds = Array.from(new Set([
-    ...(remote.deletedEventIds || []),
-    ...(local.deletedEventIds || []),
-  ].map((id) => Number(id)).filter(Number.isFinite)));
-  const byId = new Map<string, InventoryDailyReport>();
-  const byDate = new Map<string, string>();
-
-  const upsert = (report: InventoryDailyReport) => {
-    if (deletedReportIds.includes(report.id) || (report.eventId && deletedEventIds.includes(report.eventId))) return;
-    const key = inventoryReportMergeKey(report);
-    if (!key) return;
-    const dateKey = clean(report.dateKey);
-    const dateExistingKey = dateKey ? byDate.get(dateKey) : undefined;
-    const targetKey = dateExistingKey || key;
-    const existing = byId.get(targetKey);
-    const next = existing ? mergeInventoryDailyReport(existing, report) : report;
-    byId.delete(key);
-    byId.set(targetKey, next);
-    if (dateKey) byDate.set(dateKey, targetKey);
-  };
-
-  remote.reports.forEach(upsert);
-  local.reports.forEach(upsert);
-
-  return normalizeInventoryDailyState({
-    deletedReportIds,
-    deletedEventIds,
-    reports: Array.from(byId.values()),
-  });
 };
 
 const toDailyStockRow = (
@@ -732,11 +634,12 @@ export const getInventoryDailyStatus = (report?: InventoryDailyReport | null) =>
 };
 
 export function useInventoryDailyEvents(currentUserId?: string) {
-  const [state, setState, loading] = useSharedJsonState<InventoryDailyState>(
+  const [state, setRawState, loading, persistence] = useSharedJsonState<InventoryDailyState>(
     DAILY_INVENTORY_CONTROL_KEY,
     { reports: [] },
     {
       userId: currentUserId,
+      optimisticConcurrency: true,
       initializeIfMissing: false,
       pollIntervalMs: 3000,
       protectFromEmptyOverwrite: true,
@@ -747,6 +650,9 @@ export function useInventoryDailyEvents(currentUserId?: string) {
       isUsefulPayload: (payload) => normalizeInventoryDailyState(payload).reports.length > 0,
     },
   );
+  const setState: typeof setRawState = (updater) => setRawState((previous) => stampInventoryDailyChanges(
+    previous, typeof updater === 'function' ? updater(previous) : updater,
+  ));
   const [inventorySnapshot] = useSharedJsonState<InventoryStockControlSnapshot | null>(
     INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY,
     null,
@@ -905,8 +811,21 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     });
   };
 
+  const restoreReport = (report: InventoryDailyReport) => {
+    upsertReport(report.dateKey, (current) => ({
+      ...report,
+      id: current?.id || uid('ctrl'),
+      eventId: current?.eventId,
+      createdAt: current?.createdAt || nowIso(),
+      updatedAt: nowIso(),
+      updatedBy: currentUserId || '',
+    }));
+  };
+
   return {
     loading,
+    persistence,
+    restoreReport,
     reports: normalized.reports,
     inventorySnapshot,
     createEventForDate,

@@ -1,3 +1,5 @@
+import { InventoryDailyRecovery } from '../components/InventoryDailyRecovery';
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Boxes, CalendarClock, ClipboardCheck, FileText, History, Plus, Save, Trash2, Truck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -294,6 +296,12 @@ function ReviewCard({
   const editable = canReview(currentUserName, isAdmin, reviewerKey);
   const [status, setStatus] = useState<InventoryDailyReviewStatus>(review?.status || 'pending');
   const [comment, setComment] = useState(review?.comment || '');
+  const dirty = React.useRef(false);
+  React.useEffect(() => {
+    if (dirty.current) return;
+    setStatus(review?.status || 'pending');
+    setComment(review?.comment || '');
+  }, [review?.status, review?.comment, review?.reviewedAt]);
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
@@ -309,7 +317,7 @@ function ReviewCard({
       <div className="mt-4 grid gap-2">
         <select
           value={status}
-          onChange={(event) => setStatus(event.target.value as InventoryDailyReviewStatus)}
+          onChange={(event) => { dirty.current = true; setStatus(event.target.value as InventoryDailyReviewStatus); }}
           disabled={!editable}
           className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 disabled:bg-slate-50"
         >
@@ -320,14 +328,14 @@ function ReviewCard({
         </select>
         <textarea
           value={comment}
-          onChange={(event) => setComment(event.target.value)}
+          onChange={(event) => { dirty.current = true; setComment(event.target.value); }}
           disabled={!editable}
           placeholder="Observación de revisión"
           className="min-h-[64px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 disabled:bg-slate-50"
         />
         <button
           type="button"
-          onClick={() => onSave(status, comment)}
+          onClick={() => { dirty.current = false; onSave(status, comment); }}
           disabled={!editable}
           className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-950 px-3 py-2 text-sm font-black text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200"
         >
@@ -444,6 +452,7 @@ function SimpleTable({
   addLabel,
   onChange,
   clientMode = false,
+  supportMode = false,
 }: {
   title: string;
   rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow>;
@@ -451,11 +460,14 @@ function SimpleTable({
   addLabel: string;
   onChange: (rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow>) => void;
   clientMode?: boolean;
+  supportMode?: boolean;
 }) {
   const addRow = () => {
     onChange([
       ...rows,
-      clientMode
+      supportMode
+        ? { id: uid('support'), concepto: '', detalle: '', responsable: '', observation: '' }
+        : clientMode
         ? { id: uid('client'), cliente: '', pedidos: '', productos: '', observation: '' }
         : { id: uid('row'), producto: '', lote: '', cantidad: '', cliente: '', origen: '', destino: '', observation: '' },
     ]);
@@ -477,7 +489,13 @@ function SimpleTable({
       <div className="mt-3 space-y-2">
         {rows.map((row) => (
           <div key={row.id} className="grid gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2 text-xs sm:grid-cols-5">
-            {clientMode ? (
+            {supportMode ? (
+              <>
+                <input value={(row as InventoryDailySimpleRow).concepto || (row as InventoryDailySimpleRow).producto || ''} onChange={(event) => patchRow(row.id, { concepto: event.target.value, producto: event.target.value })} placeholder="Concepto" className="rounded-md border border-slate-200 px-2 py-1" />
+                <input value={(row as InventoryDailySimpleRow).detalle || (row as InventoryDailySimpleRow).observation || ''} onChange={(event) => patchRow(row.id, { detalle: event.target.value, observation: event.target.value })} placeholder="Detalle" className="rounded-md border border-slate-200 px-2 py-1 sm:col-span-2" />
+                <input value={(row as InventoryDailySimpleRow).responsable || (row as InventoryDailySimpleRow).cliente || ''} onChange={(event) => patchRow(row.id, { responsable: event.target.value, cliente: event.target.value })} placeholder="Responsable" className="rounded-md border border-slate-200 px-2 py-1" />
+              </>
+            ) : clientMode ? (
               <>
                 <input value={(row as InventoryDailyClientRow).cliente || ''} onChange={(event) => patchRow(row.id, { cliente: event.target.value })} placeholder="Cliente" className="rounded-md border border-slate-200 px-2 py-1" />
                 <input value={(row as InventoryDailyClientRow).pedidos || ''} onChange={(event) => patchRow(row.id, { pedidos: event.target.value })} placeholder="Pedidos" className="rounded-md border border-slate-200 px-2 py-1" />
@@ -617,6 +635,8 @@ export default function InventoryDailyEventsPage() {
     updateNotes,
     updateManualTable,
     loading,
+    persistence,
+    restoreReport,
   } = useInventoryDailyEvents(currentUser?.id);
   const [facturacionArchive, , archiveLoading] = useSharedJsonState<BillingArchiveEntry[]>(
     FACTURACION_ARCHIVE_KEY,
@@ -645,9 +665,15 @@ export default function InventoryDailyEventsPage() {
   const stockRows = getStockRows(currentReport);
   const stockDiffs = countStockDifferences(stockRows);
   const [notesDraft, setNotesDraft] = useState(currentReport?.notes || '');
+  const notesDirty = React.useRef(false);
+  const notesReportId = React.useRef(currentReport?.id);
 
   React.useEffect(() => {
-    setNotesDraft(currentReport?.notes || '');
+    if (notesReportId.current !== currentReport?.id || !notesDirty.current) {
+      setNotesDraft(currentReport?.notes || '');
+      notesDirty.current = false;
+      notesReportId.current = currentReport?.id;
+    }
   }, [currentReport?.id, currentReport?.notes]);
 
   const handleCreate = () => {
@@ -725,6 +751,9 @@ export default function InventoryDailyEventsPage() {
           </div>
         </div>
       </section>
+
+      <SharedSaveStatus persistence={persistence} />
+      <InventoryDailyRecovery key={selectedDateKey} dateKey={selectedDateKey} onRestore={restoreReport} />
 
       <details className="rounded-2xl border border-slate-200 bg-white shadow-sm" open>
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-5">
@@ -834,6 +863,7 @@ export default function InventoryDailyEventsPage() {
               />
               <SimpleTable
                 title="Soporte del día"
+                supportMode
                 rows={tables.support || []}
                 empty="Sin soporte registrado."
                 addLabel="Soporte"
@@ -852,7 +882,7 @@ export default function InventoryDailyEventsPage() {
                 <h3 className="text-sm font-black uppercase tracking-[0.14em] text-slate-600">Notas del evento</h3>
                 <button
                   type="button"
-                  onClick={() => updateNotes(selectedDateKey, notesDraft)}
+                  onClick={() => { notesDirty.current = false; updateNotes(selectedDateKey, notesDraft); }}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-700 hover:bg-slate-100"
                 >
                   <Save size={14} />
@@ -861,7 +891,7 @@ export default function InventoryDailyEventsPage() {
               </div>
               <textarea
                 value={notesDraft}
-                onChange={(event) => setNotesDraft(event.target.value)}
+                onChange={(event) => { notesDirty.current = true; setNotesDraft(event.target.value); }}
                 placeholder="Observaciones generales del evento diario"
                 className="mt-3 min-h-[78px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700"
               />
@@ -870,7 +900,7 @@ export default function InventoryDailyEventsPage() {
             <div className="grid gap-3 lg:grid-cols-3">
               {(['anabella', 'itzi', 'heidy'] as InventoryDailyReviewerKey[]).map((reviewerKey) => (
                 <ReviewCard
-                  key={reviewerKey}
+                  key={`${currentReport.id}:${reviewerKey}`}
                   report={currentReport}
                   reviewerKey={reviewerKey}
                   currentUserName={currentUserName}

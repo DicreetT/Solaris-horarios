@@ -1,3 +1,5 @@
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
+import { mergeInventoryDailyStates, stampInventoryDailyChanges } from '../utils/inventoryDailyMerge';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
@@ -449,12 +451,11 @@ const textLinesToManualRows = <T extends { id: string }>(
     .filter(Boolean)
     .map(factory);
 
-const shouldKeepManualDraftRow = (row: any) => clean(row?.id).startsWith('manual_');
-
 const normalizeManualMovementRows = (value: unknown, section: string): DailyManualMovementRow[] => (
     Array.isArray(value) ? value : []
 ).flatMap((raw: any) => {
     const row = {
+        ...raw,
         id: clean(raw?.id) || newManualRowId(section),
         tipo: clean(raw?.tipo),
         producto: clean(raw?.producto),
@@ -466,39 +467,39 @@ const normalizeManualMovementRows = (value: unknown, section: string): DailyManu
         bodega: clean(raw?.bodega),
         observacion: clean(raw?.observacion),
     };
-    const hasContent = clean(row.producto) || clean(row.lote) || clean(row.cantidad) ||
-        clean(row.cliente) || clean(row.origen) || clean(row.destino) ||
-        clean(row.bodega) || clean(row.observacion);
-    return hasContent || shouldKeepManualDraftRow(raw) ? [row] : [];
+    return [row];
 });
 
 const normalizeManualClientRows = (value: unknown): DailyManualClientRow[] => (
     Array.isArray(value) ? value : []
 ).flatMap((raw: any) => {
     const row = {
+        ...raw,
         id: clean(raw?.id) || newManualRowId('client'),
         cliente: clean(raw?.cliente || raw?.name),
         observacion: clean(raw?.observacion || raw?.note),
     };
-    return clean(row.cliente) || clean(row.observacion) || shouldKeepManualDraftRow(raw) ? [row] : [];
+    return [row];
 });
 
 const normalizeManualSupportRows = (value: unknown): DailyManualSupportRow[] => (
     Array.isArray(value) ? value : []
 ).flatMap((raw: any) => {
     const row = {
+        ...raw,
         id: clean(raw?.id) || newManualRowId('support'),
-        concepto: clean(raw?.concepto),
-        detalle: clean(raw?.detalle),
-        responsable: clean(raw?.responsable),
+        concepto: clean(raw?.concepto || raw?.producto),
+        detalle: clean(raw?.detalle || raw?.observation),
+        responsable: clean(raw?.responsable || raw?.cliente),
     };
-    return clean(row.concepto) || clean(row.detalle) || clean(row.responsable) || shouldKeepManualDraftRow(raw) ? [row] : [];
+    return [row];
 });
 
 const normalizeManualStockRows = (value: unknown): DailyManualStockRow[] => (
     Array.isArray(value) ? value : []
 ).flatMap((raw: any) => {
     const row = {
+        ...raw,
         id: clean(raw?.id) || newManualRowId('stock'),
         producto: clean(raw?.producto),
         lote: clean(raw?.lote),
@@ -510,10 +511,7 @@ const normalizeManualStockRows = (value: unknown): DailyManualStockRow[] => (
         zohoOk: !!raw?.zohoOk,
         observation: clean(raw?.observation || raw?.observacion),
     };
-    const hasContent = clean(row.producto) || clean(row.lote) || clean(row.bodega) ||
-        clean(row.lunaris) || clean(row.physical) || clean(row.zoho) ||
-        clean(row.observation);
-    return hasContent || shouldKeepManualDraftRow(raw) ? [row] : [];
+    return [row];
 });
 
 const buildManualTablesFromSections = (sections?: DailyInventoryControlReport['manualSections']): DailyManualTables => ({
@@ -580,6 +578,7 @@ const normalizeDailyInventoryControlState = (value: unknown): DailyInventoryCont
                     }
                     : undefined;
                 return {
+                ...report,
                 id: clean(report?.id) || uid('ctrl'),
                 dateKey: clean(report?.dateKey),
                 eventId: Number.isFinite(Number(report?.eventId)) ? Number(report.eventId) : undefined,
@@ -620,35 +619,6 @@ const normalizeDailyInventoryControlState = (value: unknown): DailyInventoryCont
     };
 };
 
-const mergeDailyInventoryControlState = (remote: unknown, local: unknown): DailyInventoryControlState => {
-    const remoteState = normalizeDailyInventoryControlState(remote);
-    const localState = normalizeDailyInventoryControlState(local);
-    const deletedReportIds = Array.from(new Set([...(remoteState.deletedReportIds || []), ...(localState.deletedReportIds || [])]));
-    const deletedEventIds = Array.from(new Set([...(remoteState.deletedEventIds || []), ...(localState.deletedEventIds || [])]));
-    const reportById = new Map<string, DailyInventoryControlReport>();
-
-    [...remoteState.reports, ...localState.reports].forEach((report) => {
-        if (deletedReportIds.includes(report.id) || (report.eventId && deletedEventIds.includes(Number(report.eventId)))) return;
-        const existing = reportById.get(report.id);
-        const reportTime = Date.parse(report.updatedAt || report.createdAt || '') || 0;
-        const existingTime = existing ? (Date.parse(existing.updatedAt || existing.createdAt || '') || 0) : -1;
-        if (!existing || reportTime >= existingTime) reportById.set(report.id, report);
-    });
-
-    const reportByDate = new Map<string, DailyInventoryControlReport>();
-    Array.from(reportById.values()).forEach((report) => {
-        const existing = reportByDate.get(report.dateKey);
-        const reportTime = Date.parse(report.updatedAt || report.createdAt || '') || 0;
-        const existingTime = existing ? (Date.parse(existing.updatedAt || existing.createdAt || '') || 0) : -1;
-        if (!existing || reportTime >= existingTime) reportByDate.set(report.dateKey, report);
-    });
-
-    return {
-        reports: Array.from(reportByDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey)),
-        deletedReportIds,
-        deletedEventIds,
-    };
-};
 
 function Dashboard() {
     const { currentUser } = useAuth();
@@ -723,7 +693,7 @@ function Dashboard() {
         (canetSeed.movimientos as any[]) || [],
         { userId: currentUser?.id, initializeIfMissing: false, pollIntervalMs: 3000 },
     );
-    const [dailyInventoryControlState, setDailyInventoryControlState] = useSharedJsonState<DailyInventoryControlState>(
+    const [dailyInventoryControlState, setRawDailyInventoryControlState, , dailyInventoryPersistence] = useSharedJsonState<DailyInventoryControlState>(
         DAILY_INVENTORY_CONTROL_KEY,
         { reports: [] },
         {
@@ -733,9 +703,14 @@ function Dashboard() {
             protectFromEmptyOverwrite: true,
             mergeBeforePersist: true,
             mergeIncomingWithLocal: true,
-            mergeStrategy: mergeDailyInventoryControlState,
+            mergeStrategy: mergeInventoryDailyStates,
+            optimisticConcurrency: true,
+            enableHistory: true,
         },
     );
+    const setDailyInventoryControlState: typeof setRawDailyInventoryControlState = (updater) => setRawDailyInventoryControlState((previous) => stampInventoryDailyChanges(
+        previous, typeof updater === 'function' ? updater(previous) : updater,
+    ));
     const [billingPaymentRequestsShared] = useSharedJsonState<DashboardPaymentRequest[]>(
         PAYMENT_REQUESTS_KEY,
         [],
@@ -2033,7 +2008,7 @@ function Dashboard() {
         }
     };
 
-    const handleSaveDailyInventoryControl = () => {
+    const handleSaveDailyInventoryControl = async () => {
         if (!activeDailyInventoryControl) return;
         const savedAt = new Date().toISOString();
         const manualTables = normalizeManualTables(activeDailyInventoryControl.manualTables, activeDailyInventoryControl.manualSections);
@@ -2106,7 +2081,12 @@ function Dashboard() {
             updatedAt: savedAt,
             updatedBy: currentUser?.id || '',
         }));
-        emitSuccessFeedback('Control inventario diario guardado.');
+        try {
+            await dailyInventoryPersistence.flush();
+            emitSuccessFeedback('Control inventario diario guardado.');
+        } catch {
+            window.alert('No se ha podido confirmar el guardado. Tus cambios siguen en este dispositivo; usa Reintentar guardado antes de cerrar.');
+        }
     };
 
     const handleDeleteDailyInventoryControl = async () => {
@@ -6374,6 +6354,7 @@ function Dashboard() {
                                         <div>
                                             <p className="text-xs font-black uppercase tracking-widest text-teal-700">Control inventario diario</p>
                                             <h4 className="text-base font-black text-teal-950">{inventoryControlDateKey}</h4>
+                                            <SharedSaveStatus persistence={dailyInventoryPersistence} />
                                         </div>
                                         <div className="flex flex-wrap items-center gap-2">
                                             <span className={`rounded-full border px-3 py-1 text-xs font-black ${dailyStockDiffCount > 0 ? 'border-amber-200 bg-amber-100 text-amber-800' : 'border-emerald-200 bg-emerald-100 text-emerald-800'}`}>
