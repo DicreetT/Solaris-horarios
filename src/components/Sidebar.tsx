@@ -11,7 +11,6 @@ import {
     LogOut,
     Lock,
     Bell,
-    Briefcase,
     CalendarClock,
     ChevronDown,
     ChevronLeft,
@@ -35,34 +34,16 @@ import {
 import { UserAvatar } from './UserAvatar';
 import { RoleBadge } from './RoleBadge';
 import { SidebarMoodBackground } from './SidebarMoodBackground';
-import { FileUploader, Attachment } from './FileUploader';
+import { LaborDocumentsPanel } from './LaborDocumentsPanel';
 import { useAuth } from '../context/AuthContext';
 import { useNotificationsContext } from '../context/NotificationsContext';
 import { useDailyStatus } from '../hooks/useDailyStatus';
 import { useTodos } from '../hooks/useTodos';
 import { useTimeData } from '../hooks/useTimeData';
-import { useSharedJsonState } from '../hooks/useSharedJsonState';
 import { USERS } from '../constants';
 import { toDateKey } from '../utils/dateUtils';
-import { calculateHours, formatHours } from '../utils/timeUtils';
+import { calculateHours } from '../utils/timeUtils';
 import { downloadUserManualPdf } from '../utils/userManualPdf';
-
-type UserLaborDocumentProfile = {
-    contract: Attachment[];
-    medical: Attachment[];
-    payroll: Attachment[];
-    updatedAt?: string;
-};
-
-type UserLaborDocumentsState = {
-    profiles: Record<string, UserLaborDocumentProfile>;
-};
-
-const EMPTY_LABOR_DOCUMENT_PROFILE: UserLaborDocumentProfile = {
-    contract: [],
-    medical: [],
-    payroll: [],
-};
 
 type RoleSidebarItem = {
     label: string;
@@ -244,15 +225,7 @@ function Sidebar({ isOpen, onClose, isCollapsed, onToggleCollapse, onOpenPasswor
         return new Date(now.getFullYear(), now.getMonth() + 1, 0);
     }, []);
     const { timeData } = useTimeData({ from: currentMonthStart, to: currentMonthEnd });
-    const [laborDocuments, setLaborDocuments] = useSharedJsonState<UserLaborDocumentsState>(
-        'user_labor_documents_v1',
-        { profiles: {} },
-    );
-
     const unreadCount = notifications.filter((n) => !n.read).length;
-    const currentLaborProfile = currentUser
-        ? laborDocuments.profiles[currentUser.id] || EMPTY_LABOR_DOCUMENT_PROFILE
-        : EMPTY_LABOR_DOCUMENT_PROFILE;
     const monthHours = useMemo(() => {
         if (!currentUser) return 0;
         const monthPrefix = toDateKey(currentMonthStart).slice(0, 7);
@@ -356,25 +329,6 @@ function Sidebar({ isOpen, onClose, isCollapsed, onToggleCollapse, onOpenPasswor
         } finally {
             setIsLoggingOut(false);
         }
-    };
-
-    const updateLaborDocuments = (section: keyof UserLaborDocumentProfile, files: Attachment[]) => {
-        if (!currentUser || section === 'updatedAt') return;
-        setLaborDocuments((prev) => {
-            const base = prev || { profiles: {} };
-            const profile = base.profiles[currentUser.id] || EMPTY_LABOR_DOCUMENT_PROFILE;
-            return {
-                ...base,
-                profiles: {
-                    ...base.profiles,
-                    [currentUser.id]: {
-                        ...profile,
-                        [section]: files,
-                        updatedAt: new Date().toISOString(),
-                    },
-                },
-            };
-        });
     };
 
     const handleDownloadUserManual = () => {
@@ -738,22 +692,25 @@ function Sidebar({ isOpen, onClose, isCollapsed, onToggleCollapse, onOpenPasswor
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
-                        className="fixed inset-0 z-[420] flex items-center justify-center bg-slate-950/45 px-4 py-6 backdrop-blur-sm"
+                        className="fixed inset-0 z-[950] flex items-center justify-center bg-slate-950/45 px-4 py-6 backdrop-blur-sm"
                         onClick={() => setShowLaborCard(false)}
                     >
                         <motion.div
                             initial={{ opacity: 0, y: 18, scale: 0.98 }}
                             animate={{ opacity: 1, y: 0, scale: 1 }}
                             exit={{ opacity: 0, y: 18, scale: 0.98 }}
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="Ficha laboral"
                             className="max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-3xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-gray-700 dark:bg-gray-900"
                             onClick={(event) => event.stopPropagation()}
                         >
                             <div className="mb-4 flex items-start justify-between gap-3">
-                                <div className="flex items-center gap-3">
+                                <div className="flex min-w-0 flex-1 items-center gap-3">
                                     <UserAvatar name={currentUser.name} size="md" />
-                                    <div>
-                                        <p className="text-lg font-black text-slate-950 dark:text-white">{currentUser.name}</p>
-                                        <p className="text-sm font-semibold text-slate-500 dark:text-gray-400">{currentUser.email}</p>
+                                    <div className="min-w-0">
+                                        <p className="truncate text-lg font-black text-slate-950 dark:text-white">{currentUser.name}</p>
+                                        <p title={currentUser.email} className="truncate text-sm font-semibold text-slate-500 dark:text-gray-400">{currentUser.email}</p>
                                     </div>
                                 </div>
                                 <button
@@ -766,63 +723,7 @@ function Sidebar({ isOpen, onClose, isCollapsed, onToggleCollapse, onOpenPasswor
                                 </button>
                             </div>
 
-                            <div className="grid gap-3 md:grid-cols-2">
-                                <section className="rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-gray-700 dark:bg-gray-800">
-                                    <div className="mb-2 flex items-center gap-2">
-                                        <Briefcase size={16} className="text-teal-700" />
-                                        <h3 className="text-sm font-black text-slate-900 dark:text-white">Contrato de trabajo</h3>
-                                    </div>
-                                    <FileUploader
-                                        folderPath={`user-labor-documents/${currentUser.id}/contract`}
-                                        existingFiles={currentLaborProfile.contract}
-                                        onUploadComplete={(files) => updateLaborDocuments('contract', files)}
-                                        compact
-                                        maxSizeMB={20}
-                                    />
-                                </section>
-
-                                <section className="rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-gray-700 dark:bg-gray-800">
-                                    <div className="mb-2 flex items-center gap-2">
-                                        <CalendarClock size={16} className="text-teal-700" />
-                                        <h3 className="text-sm font-black text-slate-900 dark:text-white">Citas médicas empresa</h3>
-                                    </div>
-                                    <FileUploader
-                                        folderPath={`user-labor-documents/${currentUser.id}/medical`}
-                                        existingFiles={currentLaborProfile.medical}
-                                        onUploadComplete={(files) => updateLaborDocuments('medical', files)}
-                                        compact
-                                        maxSizeMB={20}
-                                    />
-                                </section>
-
-                                <section className="rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-gray-700 dark:bg-gray-800">
-                                    <div className="mb-2 flex items-center gap-2">
-                                        <FileText size={16} className="text-teal-700" />
-                                        <h3 className="text-sm font-black text-slate-900 dark:text-white">Nóminas y comprobantes</h3>
-                                    </div>
-                                    <FileUploader
-                                        folderPath={`user-labor-documents/${currentUser.id}/payroll`}
-                                        existingFiles={currentLaborProfile.payroll}
-                                        onUploadComplete={(files) => updateLaborDocuments('payroll', files)}
-                                        compact
-                                        maxSizeMB={20}
-                                    />
-                                </section>
-
-                                <section className="rounded-2xl border border-teal-200 bg-teal-50 p-3 dark:border-teal-900/60 dark:bg-teal-950/30">
-                                    <div className="mb-3 flex items-center gap-2">
-                                        <Clock size={16} className="text-teal-700" />
-                                        <h3 className="text-sm font-black text-slate-900 dark:text-white">Resumen jornada del mes</h3>
-                                    </div>
-                                    <div className="rounded-2xl bg-white p-4 text-center shadow-sm dark:bg-gray-900">
-                                        <p className="text-xs font-black uppercase tracking-widest text-slate-500">Horas registradas</p>
-                                        <p className="mt-1 text-3xl font-black text-teal-700">{formatHours(monthHours)}</p>
-                                        <p className="mt-2 text-xs font-semibold text-slate-500">
-                                            {currentMonthStart.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' })}
-                                        </p>
-                                    </div>
-                                </section>
-                            </div>
+                            <LaborDocumentsPanel currentUser={currentUser} monthHours={monthHours} monthStart={currentMonthStart} />
                         </motion.div>
                     </motion.div>
                 )}

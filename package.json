@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "lint": "eslint . --ext js,jsx,ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
-    "test:inventory": "node --test tests/inventory-persistence.test.cjs"
+    "test:inventory": "node --test tests/inventory-persistence.test.cjs",
+    "test:labor": "node --test tests/labor-documents.test.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",
