@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { persistSharedJsonWithCas } from '../utils/sharedJsonConcurrency';
+import { readSharedJsonDrafts, writeSharedJsonDraft, acknowledgeSharedJsonDrafts, browserDraftStorage } from '../utils/sharedJsonDrafts';
 
 export type SharedJsonPersistence = {
   status: 'idle' | 'saving' | 'saved' | 'error';
@@ -515,6 +516,7 @@ export function useSharedJsonState<T>(
   const [localDraftSaved, setLocalDraftSaved] = useState(false);
   const saveErrorRef = useRef<string | null>(null);
   const pendingCacheKey = `shared_json_state_pending:${key}`;
+  const editorIdRef = useRef(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
   const valueRef = useRef<T>(fallbackValue);
   const fallbackRef = useRef<T>(fallbackValue);
   const mergeStrategyRef = useRef<typeof mergeStrategy>(mergeStrategy);
@@ -934,20 +936,31 @@ export function useSharedJsonState<T>(
     (updater) => {
       const prev = valueRef.current;
       const previous = prev;
-      const next =
+      const candidate =
         typeof updater === 'function'
           ? (updater as (prevState: T) => T)(prev)
           : updater;
+      const drafts = optimisticConcurrency ? readSharedJsonDrafts<T>(browserDraftStorage(), key) : [];
+      const merge = (remote: T, local: T): T => (mergeStrategyRef.current || defaultMergeRemoteLocal)(remote, local);
+      let next = drafts.reduce((value, draft) => merge(draft.payload, value), candidate);
+      const legacyDraft = optimisticConcurrency && safeReadLocal<boolean>(pendingCacheKey)
+        ? safeReadLocal<T>(localCacheKeyRef.current) : undefined;
+      if (legacyDraft !== undefined) next = merge(legacyDraft, next);
       valueRef.current = next;
       setValue(next);
       setSaveStatus('saving');
       setSaveError(null);
       saveErrorRef.current = null;
-      const pendingMarked = !optimisticConcurrency || safeWriteLocal(pendingCacheKey, true);
-      if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
-        setLocalDraftSaved(safeWriteLocal(localCacheKeyRef.current, next) && pendingMarked);
-      }
       const writeVersion = ++writeVersionRef.current;
+      const ownDraft = optimisticConcurrency
+        ? writeSharedJsonDraft(browserDraftStorage(), key, editorIdRef.current, writeVersion, next) : undefined;
+      const acknowledgedDrafts = ownDraft ? [...drafts, ownDraft] : drafts;
+      // Migrate the older single-cache pending flag only after the draft is durable.
+      if (ownDraft && legacyDraft !== undefined) safeWriteLocal(pendingCacheKey, false);
+      if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
+        const cached = safeWriteLocal(localCacheKeyRef.current, next);
+        setLocalDraftSaved(optimisticConcurrency ? !!ownDraft : cached);
+      }
       retryVersionRef.current = writeVersion;
       retryAttemptRef.current = 0;
       if (retryTimerRef.current != null) {
@@ -962,18 +975,22 @@ export function useSharedJsonState<T>(
           .then(async () => {
             if (optimisticConcurrency && writeVersionRef.current !== writeVersion) return;
             const stored = await persist(next);
+            if (optimisticConcurrency) acknowledgeSharedJsonDrafts(browserDraftStorage(), acknowledgedDrafts);
             retryAttemptRef.current = 0;
             lastPersistedVersionRef.current = Math.max(lastPersistedVersionRef.current, writeVersion);
             if (writeVersionRef.current !== writeVersion) return;
             setSaveStatus('saved');
             setSaveError(null);
             saveErrorRef.current = null;
-            if (optimisticConcurrency) safeWriteLocal(pendingCacheKey, false);
-            if (stored === next) return;
-            valueRef.current = stored;
-            setValue(stored);
-            if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(stored)) {
-              safeWriteLocal(localCacheKeyRef.current, stored);
+            // Realtime/focus reads may have delivered newer remote edits while
+            // this save was creating its history and backup. Never roll them back.
+            if (!optimisticConcurrency && stored === next) return;
+            const reconciled = optimisticConcurrency ? merge(stored, valueRef.current) : stored;
+            if (reconciled === valueRef.current) return;
+            valueRef.current = reconciled;
+            setValue(reconciled);
+            if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(reconciled)) {
+              safeWriteLocal(localCacheKeyRef.current, reconciled);
             }
           })
           .catch((error) => {
@@ -1060,15 +1077,19 @@ export function useSharedJsonState<T>(
   useEffect(() => {
     if (!optimisticConcurrency) return;
     const retryPending = () => {
-      if (safeReadLocal<boolean>(pendingCacheKey)) {
-        const draft = safeReadLocal<T>(localCacheKeyRef.current);
-        if (draft !== undefined) setSharedValue(draft);
+      if (!saveErrorRef.current && writeVersionRef.current > lastPersistedVersionRef.current) return;
+      if (readSharedJsonDrafts<T>(browserDraftStorage(), key).length || safeReadLocal<boolean>(pendingCacheKey)) {
+        setSharedValue(valueRef.current);
       }
     };
     retryPending();
     window.addEventListener('online', retryPending);
-    return () => window.removeEventListener('online', retryPending);
-  }, [optimisticConcurrency, pendingCacheKey, setSharedValue]);
+    window.addEventListener('focus', retryPending);
+    return () => {
+      window.removeEventListener('online', retryPending);
+      window.removeEventListener('focus', retryPending);
+    };
+  }, [optimisticConcurrency, pendingCacheKey, setSharedValue, key]);
 
   const flush = useCallback(async () => {
     let queue: Promise<void>;
