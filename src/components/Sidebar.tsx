@@ -139,6 +139,8 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
     ],
     heidy: [
+        { path: '/time-tracking?view=vacations', label: 'Vacaciones del equipo', icon: CalendarClock,
+            isActive: (pathname, search) => pathname === '/time-tracking' && new URLSearchParams(search).get('view') === 'vacations' },
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/eventos-inventario', label: 'Evento inventario', icon: CalendarClock },

@@ -45,14 +45,13 @@ export function useWorkProfile() {
 
     const updateProfileMutation = useMutation({
         mutationFn: async ({ userId, updates }: { userId: string; updates: Partial<UserProfile> }) => {
-            // Upsert: Try to update, if not found (rows=0), insert. 
-            // Actually 'upsert' method is cleaner.
-            const { error } = await supabase
+            const { data, error } = await supabase
                 .from('user_profiles')
                 .upsert({ user_id: userId, ...updates })
                 .select();
 
             if (error) throw error;
+            if (!data?.length) throw new Error('No se pudo confirmar el guardado del perfil.');
         },
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['user_profiles'] });

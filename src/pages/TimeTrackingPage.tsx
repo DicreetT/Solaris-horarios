@@ -28,6 +28,10 @@ export default function TimeTrackingPage() {
     const [adminViewMode, setAdminViewMode] = useState<'table' | 'details'>('table');
     const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
     const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+    const [savingProfile, setSavingProfile] = useState(false);
+    const [profileSaveError, setProfileSaveError] = useState('');
+    const [profileSaved, setProfileSaved] = useState(false);
+    const vacationsOnly = !isAdmin || searchParams.get('view') === 'vacations';
 
     // Month Selection State (Defaults to current month)
     const [selectedDate, setSelectedDate] = useState(new Date());
@@ -627,9 +631,9 @@ export default function TimeTrackingPage() {
     };
 
     const renderAdminTable = () => {
-        const canEditWorkProfile = !!isAdmin;
+        const canEditWorkProfile = !!isAdmin && !vacationsOnly;
         const canEditVacationProfile = canManageVacationBalances;
-        const canExpandUserLogs = !!isAdmin;
+        const canExpandUserLogs = !!isAdmin && !vacationsOnly;
 
         return (
             <div className="bg-white border border-gray-200 rounded-3xl shadow-xl overflow-hidden min-h-[400px]">
@@ -638,10 +642,12 @@ export default function TimeTrackingPage() {
                         <thead className="bg-gray-900 text-white font-bold uppercase text-xs">
                             <tr>
                                 <th className="px-6 py-4">Usuario</th>
+                                {!vacationsOnly && <>
                                 <th className="px-6 py-4 text-center">Horas Sem.</th>
                                 <th className="px-6 py-4 text-center">Meta ({selectedDate.toLocaleString('es-ES', { month: 'short' })})</th>
                                 <th className="px-6 py-4 text-center">Trabajadas</th>
                                 <th className="px-6 py-4 text-center">Pendientes</th>
+                                </>}
                                 <th className="px-6 py-4 text-center">Vacaciones</th>
                                 <th className="px-6 py-4 text-center">Usadas</th>
                                 <th className="px-6 py-4 text-center">Restantes</th>
@@ -676,6 +682,7 @@ export default function TimeTrackingPage() {
                                                 </div>
                                             </td>
 
+                                            {!vacationsOnly && <>
                                             {/* Weekly Hours */}
                                             <td className="px-6 py-4 text-center">
                                                 {isEditing && canEditWorkProfile ? (
@@ -711,12 +718,16 @@ export default function TimeTrackingPage() {
                                                 {(monthlyTarget - workedTotal).toFixed(1)}h
                                             </td>
 
+                                            </>}
                                             {/* Vacation Total */}
                                             <td className="px-6 py-4 text-center border-l border-gray-100">
                                                 {isEditing && canEditVacationProfile ? (
                                                     <input
                                                         type="number"
                                                         className="w-16 p-1 border rounded text-center bg-white border-blue-400"
+                                                        aria-label={`Días de vacaciones de ${user.name}`}
+                                                        min="0"
+                                                        disabled={savingProfile}
                                                         value={editForm.vacation_days_total}
                                                         onChange={e => setEditForm({ ...editForm, vacation_days_total: parseInt(e.target.value) || 0 })}
                                                     />
@@ -731,6 +742,9 @@ export default function TimeTrackingPage() {
                                                     <input
                                                         type="number"
                                                         className="w-16 p-1 border rounded text-center bg-white border-blue-400"
+                                                        aria-label={`Días usados de ${user.name}`}
+                                                        min="0"
+                                                        disabled={savingProfile}
                                                         value={editForm.displayed_vacation_used}
                                                         onChange={e => setEditForm({ ...editForm, displayed_vacation_used: parseInt(e.target.value) || 0 })}
                                                     />
@@ -744,7 +758,18 @@ export default function TimeTrackingPage() {
                                             <td className="px-6 py-4 text-center">
                                                 {isEditing ? (
                                                     <button
-                                                        onClick={() => {
+                                                        type="button"
+                                                        disabled={savingProfile}
+                                                        aria-label={`${canEditWorkProfile ? 'Guardar perfil' : 'Guardar vacaciones'} de ${user.name}`}
+                                                        onClick={async () => {
+                                                            if (savingProfile) return;
+                                                            if (editForm.vacation_days_total < 0 || editForm.displayed_vacation_used < 0) {
+                                                                setProfileSaveError('Los días de vacaciones y los días usados no pueden ser negativos.');
+                                                                return;
+                                                            }
+                                                            setSavingProfile(true);
+                                                            setProfileSaveError('');
+                                                            setProfileSaved(false);
                                                             // Calculate adjustments
                                                             const newHoursAdjustment = editForm.displayed_worked_hours - workedCalculated;
                                                             const newVacationAdjustment = editForm.displayed_vacation_used - vacationUsedCalculated;
@@ -760,11 +785,15 @@ export default function TimeTrackingPage() {
                                                                     vacation_adjustment: newVacationAdjustment
                                                                 };
 
-                                                            updateProfile({
-                                                                userId: user.id,
-                                                                updates,
-                                                            });
-                                                            setEditingProfileId(null);
+                                                            try {
+                                                                await updateProfile({ userId: user.id, updates });
+                                                                setEditingProfileId(null);
+                                                                setProfileSaved(true);
+                                                            } catch {
+                                                                setProfileSaveError('No se pudieron guardar los cambios. Comprueba la conexión y los permisos e inténtalo de nuevo.');
+                                                            } finally {
+                                                                setSavingProfile(false);
+                                                            }
                                                         }}
                                                         className="text-green-600 hover:bg-green-50 p-2 rounded-full"
                                                     >
@@ -776,6 +805,8 @@ export default function TimeTrackingPage() {
                                                             <button
                                                                 onClick={() => {
                                                                     setEditingProfileId(user.id);
+                                                                    setProfileSaveError('');
+                                                                    setProfileSaved(false);
                                                                     setEditForm({
                                                                         weekly_hours: profile.weekly_hours,
                                                                         vacation_days_total: profile.vacation_days_total,
@@ -784,6 +815,7 @@ export default function TimeTrackingPage() {
                                                                     });
                                                                 }}
                                                                 className="text-gray-400 hover:text-blue-600 hover:bg-blue-50 p-2 rounded-full transition-all"
+                                                                disabled={savingProfile}
                                                                 title={canEditWorkProfile ? 'Editar perfil' : 'Editar vacaciones'}
                                                                 aria-label={canEditWorkProfile ? 'Editar perfil' : 'Editar vacaciones'}
                                                             >
@@ -807,7 +839,7 @@ export default function TimeTrackingPage() {
                                                 )}
                                             </td>
                                         </tr>
-                                        {isExpanded && (
+                                        {isExpanded && canExpandUserLogs && (
                                             <tr>
                                                 <td colSpan={9} className="bg-gray-50/50 p-6 shadow-inner">
                                                     <div className="bg-white rounded-2xl border border-gray-200 p-6">
@@ -835,14 +867,14 @@ export default function TimeTrackingPage() {
             <div className="mb-8 flex flex-col md:flex-row items-center justify-between gap-4">
                 <div>
                     <h1 className="text-3xl font-black text-gray-900 flex items-center gap-3">
-                        Registro Horario
+                        {canManageVacationBalances && !forcedUserId && vacationsOnly ? 'Vacaciones del equipo' : 'Registro Horario'}
                         {adminViewMode === 'details' && !isAdmin && (
                             <span className="text-gray-400 text-xl font-medium flex items-center gap-2">
                                 / <UserIcon size={20} /> Mi Registro
                             </span>
                         )}
                     </h1>
-                    <p className="text-gray-500 mt-1">Gestión de horas y vacaciones.</p>
+                    <p className="text-gray-500 mt-1">{canManageVacationBalances && !forcedUserId && vacationsOnly ? 'Ajusta los días asignados y usados de cada persona. Los días restantes se calculan automáticamente.' : 'Gestión de horas y vacaciones.'}</p>
                 </div>
 
                 {/* Month Selector */}
@@ -859,7 +891,9 @@ export default function TimeTrackingPage() {
                 </div>
             </div>
 
-            {isAdmin && !forcedUserId ? (
+            {profileSaveError && <p role="alert" className="mb-4 rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900">{profileSaveError}</p>}
+            {profileSaved && <p role="status" className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">Cambios guardados correctamente.</p>}
+            {canManageVacationBalances && !forcedUserId ? (
                 <div className="space-y-8">
                     {renderAdminTable()}
                 </div>
