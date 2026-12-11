@@ -7,6 +7,8 @@ export type SharedJsonPersistence = {
   status: 'idle' | 'saving' | 'saved' | 'error';
   error: string | null;
   localDraftSaved: boolean;
+  syncError: string | null;
+  refresh: () => void;
   retry: () => void;
   flush: () => Promise<void>;
 };
@@ -514,6 +516,8 @@ export function useSharedJsonState<T>(
   const [saveStatus, setSaveStatus] = useState<SharedJsonPersistence['status']>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [localDraftSaved, setLocalDraftSaved] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const refreshRef = useRef<() => void>(() => {});
   const saveErrorRef = useRef<string | null>(null);
   const pendingCacheKey = `shared_json_state_pending:${key}`;
   const editorIdRef = useRef(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
@@ -747,7 +751,10 @@ export function useSharedJsonState<T>(
         error = result.error;
       } catch (err) {
         console.error(`[shared_json_state] load timeout/failure for key ${key}:`, err);
-        if (active && !silent) setLoading(false);
+        if (active) {
+          setSyncError('No se pudieron cargar los últimos cambios del equipo.');
+          setLoading(false);
+        }
         return;
       }
 
@@ -755,12 +762,14 @@ export function useSharedJsonState<T>(
 
       if (error) {
         console.error(`[shared_json_state] load failed for key ${key}:`, error);
+        setSyncError('No se pudieron cargar los últimos cambios del equipo.');
         // Mantener último estado válido para evitar "parpadeos" (vacío -> vuelve),
         // especialmente cuando hay timeouts/transitorios de red.
         setLoading(false);
         return;
       }
 
+      setSyncError(null);
       const hasPayload = data && Object.prototype.hasOwnProperty.call(data, 'payload');
       if (hasPayload && data?.payload !== undefined) {
         const incomingRaw = ((data.payload as T) ?? fallbackRef.current);
@@ -847,9 +856,9 @@ export function useSharedJsonState<T>(
       if (active && !silent) setLoading(false);
     };
 
-    const load = async (silent = false) => {
+    const load = async (silent = false, force = false) => {
       const now = Date.now();
-      if (silent && now - lastRefreshAtRef.current < MIN_SHARED_JSON_REFRESH_GAP_MS) {
+      if (silent && !force && now - lastRefreshAtRef.current < MIN_SHARED_JSON_REFRESH_GAP_MS) {
         return;
       }
       lastRefreshAtRef.current = now;
@@ -866,11 +875,12 @@ export function useSharedJsonState<T>(
         if (!active) return;
         if (queuedSilentRefresh) {
           queuedSilentRefresh = false;
-          void load(true);
+          void load(true, true);
         }
       }
     };
 
+    refreshRef.current = () => { void load(true, true); };
     void load();
 
     const refresh = () => {
@@ -940,6 +950,9 @@ export function useSharedJsonState<T>(
         typeof updater === 'function'
           ? (updater as (prevState: T) => T)(prev)
           : updater;
+      // Functional no-ops must not write or trigger realtime feedback loops.
+      // Explicit snapshots still persist, including retries of failed saves.
+      if (typeof updater === 'function' && Object.is(candidate, prev)) return;
       const drafts = optimisticConcurrency ? readSharedJsonDrafts<T>(browserDraftStorage(), key) : [];
       const merge = (remote: T, local: T): T => (mergeStrategyRef.current || defaultMergeRemoteLocal)(remote, local);
       let next = drafts.reduce((value, draft) => merge(draft.payload, value), candidate);
@@ -1102,5 +1115,5 @@ export function useSharedJsonState<T>(
     }
   }, []);
 
-  return [value, setSharedValue, loading, { status: saveStatus, error: saveError, localDraftSaved, retry: () => setSharedValue(valueRef.current), flush }];
+  return [value, setSharedValue, loading, { status: saveStatus, error: saveError, localDraftSaved, syncError, refresh: () => refreshRef.current(), retry: () => setSharedValue(valueRef.current), flush }];
 }

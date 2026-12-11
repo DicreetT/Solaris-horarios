@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, Send, ClipboardCheck, Truck, Plus, Trash2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { useAuth } from '../context/AuthContext';
 import { useSharedJsonState } from '../hooks/useSharedJsonState';
 import { InventoryMovementRow, useInventoryMovementsDB } from '../hooks/useInventoryMovementsDB';
@@ -2039,7 +2041,7 @@ export default function FacturacionPage() {
     createdAtMs: number;
   }>>([]);
 
-  const [orders, setOrders, ordersLoading] = useSharedJsonState<BillingOrder[]>(
+  const [orders, setOrders, ordersLoading, ordersPersistence] = useSharedJsonState<BillingOrder[]>(
     FACTURACION_ORDERS_KEY,
     [],
     {
@@ -2051,7 +2053,7 @@ export default function FacturacionPage() {
       mergeIncomingWithLocal: true,
     },
   );
-  const [archives, setArchives] = useSharedJsonState<BillingArchiveEntry[]>(
+  const [archives, setArchives, , archivesPersistence] = useSharedJsonState<BillingArchiveEntry[]>(
     FACTURACION_ARCHIVE_KEY,
     [],
     {
@@ -2063,7 +2065,7 @@ export default function FacturacionPage() {
       mergeIncomingWithLocal: true,
     },
   );
-  const [labelQueue, setLabelQueue] = useSharedJsonState<BillingLabelDoc[]>(
+  const [labelQueue, setLabelQueue, , labelsPersistence] = useSharedJsonState<BillingLabelDoc[]>(
     FACTURACION_LABELS_KEY,
     [],
     {
@@ -3994,6 +3996,17 @@ export default function FacturacionPage() {
         </p>
       </section>
 
+      {[
+        { label: 'Pedidos', persistence: ordersPersistence },
+        { label: 'Archivo de despachos', persistence: archivesPersistence },
+        { label: 'Etiquetas', persistence: labelsPersistence },
+      ].filter(({ persistence }) => persistence.status === 'error' || persistence.syncError).map(({ label, persistence }) => (
+        <section key={label} aria-label={`Estado de ${label.toLowerCase()}`}>
+          <h2 className="mb-1 text-sm font-bold text-amber-950">{label}</h2>
+          <SharedSaveStatus persistence={persistence} />
+        </section>
+      ))}
+
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="grid gap-3 md:grid-cols-6">
           <label className="text-xs font-black uppercase tracking-wide text-slate-600">
@@ -4204,7 +4217,9 @@ export default function FacturacionPage() {
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-xl font-black text-slate-950">Cola de pedidos</h2>
           <span className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-black text-slate-700">
-            {ordersLoading && activeOrders.length === 0
+            {ordersPersistence.syncError
+              ? 'Sin sincronizar'
+              : ordersLoading && activeOrders.length === 0
               ? 'Cargando...'
               : dispatchSearchText
                 ? `${filteredActiveOrders.length} de ${activeOrders.length} activo(s)`
@@ -4232,7 +4247,13 @@ export default function FacturacionPage() {
 
         {filteredActiveOrders.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm font-semibold text-slate-600">
-            {dispatchSearchText ? 'No hay resultados para ese filtro.' : 'No hay pedidos todavía.'}
+            {ordersLoading ? 'Cargando pedidos…'
+              : ordersPersistence.syncError ? 'No se pudieron cargar o actualizar los pedidos. Reintenta la carga con «Actualizar ahora».'
+              : dispatchSearchText ? 'No hay resultados para ese filtro.'
+              : 'No hay pedidos pendientes. Los pedidos despachados o cancelados no aparecen en esta cola.'}
+            <Link to="/folders" className="mt-2 block font-bold text-indigo-700 underline">
+              Ver archivo de despachos en Carpetas
+            </Link>
           </div>
         ) : (
           <div className="space-y-4">
