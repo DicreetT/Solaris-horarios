@@ -518,6 +518,8 @@ export function useSharedJsonState<T>(
   const [localDraftSaved, setLocalDraftSaved] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const refreshRef = useRef<() => void>(() => {});
+  const recoveryQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const recoveryVersionRef = useRef(0);
   const saveErrorRef = useRef<string | null>(null);
   const pendingCacheKey = `shared_json_state_pending:${key}`;
   const editorIdRef = useRef(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
@@ -585,119 +587,134 @@ export function useSharedJsonState<T>(
         }
       }
 
-      const persistHistory = async (payload: T | undefined, source: SharedJsonHistorySnapshot['source']) => {
-        if (!enableHistory || payload === undefined || isEffectivelyEmpty(payload)) return;
-        const isUseful = isUsefulPayloadRef.current;
-        if (isUseful && !isUseful(payload)) return;
-        const historyKey = sharedJsonHistoryKeyFor(key);
-        try {
-          const snapshot: SharedJsonHistorySnapshot = {
-            id: `${Date.now()}-${source}-${Math.random().toString(36).slice(2)}`,
-            savedAt: new Date().toISOString(),
-            source,
-            updatedBy: userId || null,
-            payload,
-          };
-          const mergeHistory = (remote: any) => {
-            const existing = Array.isArray(remote?.snapshots) ? remote.snapshots : [];
-            const seenPayloads = new Set<string>();
-            const snapshots = [snapshot, ...existing]
-            .filter((item) => {
-              const signature = historyPayloadSignature(item.payload);
-              if (seenPayloads.has(signature)) return false;
-              seenPayloads.add(signature);
-              return true;
-            })
-            .slice(0, Math.max(1, maxHistoryEntries));
-            return { snapshots };
-          };
-          if (optimisticConcurrency) {
-            await withTimeout(persistSharedJsonWithCas(
-              supabase, historyKey, { snapshots: [snapshot] }, mergeHistory, userId,
-            ), 30000, `shared_json_state guarded history ${key}`);
-            return;
+      const persistRecoveryCopies = async () => {
+        const persistHistory = async (payload: T | undefined, source: SharedJsonHistorySnapshot['source']) => {
+          if (!enableHistory || payload === undefined || isEffectivelyEmpty(payload)) return;
+          const isUseful = isUsefulPayloadRef.current;
+          if (isUseful && !isUseful(payload)) return;
+          const historyKey = sharedJsonHistoryKeyFor(key);
+          try {
+            const snapshot: SharedJsonHistorySnapshot = {
+              id: `${Date.now()}-${source}-${Math.random().toString(36).slice(2)}`,
+              savedAt: new Date().toISOString(),
+              source,
+              updatedBy: userId || null,
+              payload,
+            };
+            const mergeHistory = (remote: any) => {
+              const existing = Array.isArray(remote?.snapshots) ? remote.snapshots : [];
+              const seenPayloads = new Set<string>();
+              const snapshots = [snapshot, ...existing]
+              .filter((item) => {
+                const signature = historyPayloadSignature(item.payload);
+                if (seenPayloads.has(signature)) return false;
+                seenPayloads.add(signature);
+                return true;
+              })
+              .slice(0, Math.max(1, maxHistoryEntries));
+              return { snapshots };
+            };
+            if (optimisticConcurrency) {
+              await withTimeout(persistSharedJsonWithCas(
+                supabase, historyKey, { snapshots: [snapshot] }, mergeHistory, userId,
+              ), 30000, `shared_json_state guarded history ${key}`);
+              return;
+            }
+            const { data, error: readError } = await withTimeout<{ data: any; error: any }>(
+              supabase.from('shared_json_state').select('payload').eq('key', historyKey).maybeSingle(),
+              12000, `shared_json_state history-read ${key}`,
+            );
+            if (readError) throw readError;
+            const { snapshots } = mergeHistory(data?.payload);
+            const { error } = await withTimeout<{ error: any }>(
+              supabase
+                .from('shared_json_state')
+                .upsert(
+                  {
+                    key: historyKey,
+                    payload: { snapshots },
+                    updated_by: userId || null,
+                  },
+                  { onConflict: 'key' },
+                ),
+              15000,
+              `shared_json_state history-upsert ${key}`,
+            );
+            if (error) {
+              console.error(`[shared_json_state] history upsert failed for key ${key}:`, error);
+            }
+          } catch (error) {
+            console.error(`[shared_json_state] history failed for key ${key}:`, error);
           }
-          const { data, error: readError } = await withTimeout<{ data: any; error: any }>(
-            supabase.from('shared_json_state').select('payload').eq('key', historyKey).maybeSingle(),
-            12000, `shared_json_state history-read ${key}`,
-          );
-          if (readError) throw readError;
-          const { snapshots } = mergeHistory(data?.payload);
+        };
+
+        if (previousRemotePayload !== undefined) {
+          await persistHistory(previousRemotePayload, 'before_remote');
+        }
+
+        if (!optimisticConcurrency) {
           const { error } = await withTimeout<{ error: any }>(
             supabase
               .from('shared_json_state')
               .upsert(
                 {
-                  key: historyKey,
-                  payload: { snapshots },
+                  key,
+                  payload: payloadToStore as any,
                   updated_by: userId || null,
                 },
                 { onConflict: 'key' },
               ),
             15000,
-            `shared_json_state history-upsert ${key}`,
+            `shared_json_state upsert ${key}`,
           );
           if (error) {
-            console.error(`[shared_json_state] history upsert failed for key ${key}:`, error);
+            console.error(`[shared_json_state] upsert failed for key ${key}:`, error);
+            throw error;
           }
-        } catch (error) {
-          console.error(`[shared_json_state] history failed for key ${key}:`, error);
+        }
+
+        await persistHistory(payloadToStore, 'after_save');
+
+        if (
+          protectFromEmptyOverwrite &&
+          !preferRemoteSnapshot &&
+          !isEffectivelyEmpty(payloadToStore) &&
+          (!isUsefulPayloadRef.current || isUsefulPayloadRef.current(payloadToStore))
+        ) {
+          const backupKey = backupKeyRef.current;
+          const { error: backupError } = await withTimeout<{ error: any }>(
+            supabase
+              .from('shared_json_state')
+              .upsert(
+                {
+                  key: backupKey,
+                  payload: payloadToStore as any,
+                  updated_by: userId || null,
+                },
+                { onConflict: 'key' },
+              ),
+            15000,
+            `shared_json_state backup upsert ${backupKey}`,
+          );
+          if (backupError) {
+            console.error(`[shared_json_state] backup upsert failed for key ${backupKey}:`, backupError);
+          } else {
+            if (!optimisticConcurrency) safeWriteLocal(localCacheKeyRef.current, payloadToStore);
+          }
         }
       };
-
-      if (previousRemotePayload !== undefined) {
-        await persistHistory(previousRemotePayload, 'before_remote');
-      }
-
-      if (!optimisticConcurrency) {
-        const { error } = await withTimeout<{ error: any }>(
-          supabase
-            .from('shared_json_state')
-            .upsert(
-              {
-                key,
-                payload: payloadToStore as any,
-                updated_by: userId || null,
-              },
-              { onConflict: 'key' },
-            ),
-          15000,
-          `shared_json_state upsert ${key}`,
-        );
-        if (error) {
-          console.error(`[shared_json_state] upsert failed for key ${key}:`, error);
-          throw error;
-        }
-      }
-
-      await persistHistory(payloadToStore, 'after_save');
-
-      if (
-        protectFromEmptyOverwrite &&
-        !preferRemoteSnapshot &&
-        !isEffectivelyEmpty(payloadToStore) &&
-        (!isUsefulPayloadRef.current || isUsefulPayloadRef.current(payloadToStore))
-      ) {
-        const backupKey = backupKeyRef.current;
-        const { error: backupError } = await withTimeout<{ error: any }>(
-          supabase
-            .from('shared_json_state')
-            .upsert(
-              {
-                key: backupKey,
-                payload: payloadToStore as any,
-                updated_by: userId || null,
-              },
-              { onConflict: 'key' },
-            ),
-          15000,
-          `shared_json_state backup upsert ${backupKey}`,
-        );
-        if (backupError) {
-          console.error(`[shared_json_state] backup upsert failed for key ${backupKey}:`, backupError);
-        } else {
-          if (!optimisticConcurrency) safeWriteLocal(localCacheKeyRef.current, payloadToStore);
-        }
+      if (optimisticConcurrency) {
+        // A slow history/backup request must not block the next edited cell.
+        const recoveryVersion = ++recoveryVersionRef.current;
+        recoveryQueueRef.current = trackSharedJsonWrite(recoveryQueueRef.current
+          .catch(() => {})
+          .then(async () => {
+            if (recoveryVersion !== recoveryVersionRef.current) return;
+            await persistRecoveryCopies();
+          })
+          .catch((error) => console.error(`[shared_json_state] recovery copy failed for ${key}:`, error)));
+      } else {
+        await persistRecoveryCopies();
       }
       return payloadToStore;
     },
@@ -857,34 +874,33 @@ export function useSharedJsonState<T>(
     };
 
     const load = async (silent = false, force = false) => {
-      const now = Date.now();
-      if (silent && !force && now - lastRefreshAtRef.current < MIN_SHARED_JSON_REFRESH_GAP_MS) {
-        return;
-      }
-      lastRefreshAtRef.current = now;
       if (loadInFlight) {
-        // Evita lecturas concurrentes que acaban pisando estado nuevo con respuesta vieja.
         queuedSilentRefresh = true;
         return;
       }
+      const now = Date.now();
+      const refreshGap = optimisticConcurrency && pollIntervalMs > 0
+        ? Math.min(MIN_SHARED_JSON_REFRESH_GAP_MS, pollIntervalMs)
+        : MIN_SHARED_JSON_REFRESH_GAP_MS;
+      if (silent && !force && now - lastRefreshAtRef.current < refreshGap) return;
+      lastRefreshAtRef.current = now;
       loadInFlight = true;
       try {
         await runLoad(silent);
       } finally {
         loadInFlight = false;
-        if (!active) return;
-        if (queuedSilentRefresh) {
+        if (active && queuedSilentRefresh) {
           queuedSilentRefresh = false;
           void load(true, true);
         }
       }
     };
-
     refreshRef.current = () => { void load(true, true); };
+
     void load();
 
     const refresh = () => {
-      void load(true);
+      void load(true, optimisticConcurrency);
     };
 
     const intervalId = pollIntervalMs > 0
@@ -893,7 +909,7 @@ export function useSharedJsonState<T>(
         }, pollIntervalMs)
       : null;
     const onVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') refresh();
+      if (document.visibilityState === 'visible') void load(true, true);
     };
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
     window.addEventListener('focus', onVisibilityOrFocus);
@@ -908,6 +924,7 @@ export function useSharedJsonState<T>(
           filter: `key=eq.${key}`,
         },
         (payload: any) => {
+          if (!active) return;
           const nextRaw = payload?.new?.payload;
           if (nextRaw === undefined) return;
           if (protectFromEmptyOverwrite && isEffectivelyEmpty(nextRaw) && !isEffectivelyEmpty(valueRef.current)) {
@@ -940,7 +957,7 @@ export function useSharedJsonState<T>(
       }
       void supabase.removeChannel(channel);
     };
-  }, [key, initializeIfMissing, mergeIncomingWithLocal, persist, pollIntervalMs, protectFromEmptyOverwrite]);
+  }, [key, initializeIfMissing, mergeIncomingWithLocal, persist, pollIntervalMs, protectFromEmptyOverwrite, optimisticConcurrency, preferRemoteSnapshot]);
 
   const setSharedValue = useCallback<React.Dispatch<React.SetStateAction<T>>>(
     (updater) => {
@@ -987,6 +1004,11 @@ export function useSharedJsonState<T>(
           })
           .then(async () => {
             if (optimisticConcurrency && writeVersionRef.current !== writeVersion) return;
+            if (optimisticConcurrency) {
+              // Keep drafts durable immediately; coalesce rapid typing into one request.
+              await new Promise((resolve) => window.setTimeout(resolve, 350));
+              if (writeVersionRef.current !== writeVersion) return;
+            }
             const stored = await persist(next);
             if (optimisticConcurrency) acknowledgeSharedJsonDrafts(browserDraftStorage(), acknowledgedDrafts);
             retryAttemptRef.current = 0;
@@ -1096,9 +1118,13 @@ export function useSharedJsonState<T>(
       }
     };
     retryPending();
+    const retryInterval = window.setInterval(() => {
+      if (saveErrorRef.current && navigator.onLine) retryPending();
+    }, 5000);
     window.addEventListener('online', retryPending);
     window.addEventListener('focus', retryPending);
     return () => {
+      window.clearInterval(retryInterval);
       window.removeEventListener('online', retryPending);
       window.removeEventListener('focus', retryPending);
     };

@@ -1,7 +1,7 @@
 import { InventoryDailyRecovery } from '../components/InventoryDailyRecovery';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Boxes, CalendarClock, ClipboardCheck, FileText, History, Plus, Save, Trash2, Truck } from 'lucide-react';
+import { AlertTriangle, Boxes, CalendarClock, ClipboardCheck, FileText, History, Plus, Trash2, Truck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
   getInventoryDailyStatus,
@@ -284,24 +284,18 @@ function ReviewCard({
   reviewerKey,
   currentUserName,
   isAdmin,
-  onSave,
+  onChange,
 }: {
   report: InventoryDailyReport;
   reviewerKey: InventoryDailyReviewerKey;
   currentUserName: string;
   isAdmin: boolean;
-  onSave: (status: InventoryDailyReviewStatus, comment: string) => void;
+  onChange: (patch: { status?: InventoryDailyReviewStatus; comment?: string }) => void;
 }) {
   const review = report.reviews?.[reviewerKey];
   const editable = canReview(currentUserName, isAdmin, reviewerKey);
-  const [status, setStatus] = useState<InventoryDailyReviewStatus>(review?.status || 'pending');
-  const [comment, setComment] = useState(review?.comment || '');
-  const dirty = React.useRef(false);
-  React.useEffect(() => {
-    if (dirty.current) return;
-    setStatus(review?.status || 'pending');
-    setComment(review?.comment || '');
-  }, [review?.status, review?.comment, review?.reviewedAt]);
+  const status = review?.status || 'pending';
+  const comment = review?.comment || '';
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
@@ -317,7 +311,8 @@ function ReviewCard({
       <div className="mt-4 grid gap-2">
         <select
           value={status}
-          onChange={(event) => { dirty.current = true; setStatus(event.target.value as InventoryDailyReviewStatus); }}
+          aria-label={`Estado de revisión de ${review?.label}`}
+          onChange={(event) => onChange({ status: event.target.value as InventoryDailyReviewStatus })}
           disabled={!editable}
           className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 disabled:bg-slate-50"
         >
@@ -328,20 +323,13 @@ function ReviewCard({
         </select>
         <textarea
           value={comment}
-          onChange={(event) => { dirty.current = true; setComment(event.target.value); }}
+          aria-label={`Observación de revisión de ${review?.label}`}
+          onChange={(event) => onChange({ comment: event.target.value })}
           disabled={!editable}
           placeholder="Observación de revisión"
           className="min-h-[64px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 disabled:bg-slate-50"
         />
-        <button
-          type="button"
-          onClick={() => { dirty.current = false; onSave(status, comment); }}
-          disabled={!editable}
-          className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-950 px-3 py-2 text-sm font-black text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200"
-        >
-          <Save size={15} />
-          Guardar revisión
-        </button>
+        <p className="text-xs text-slate-500">La revisión se guarda automáticamente.</p>
       </div>
       {review?.reviewedAt && (
         <p className="mt-3 text-xs font-semibold text-slate-500">
@@ -458,12 +446,12 @@ function SimpleTable({
   rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow>;
   empty: string;
   addLabel: string;
-  onChange: (rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow>) => void;
+  onChange: (updater: (rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow>) => Array<InventoryDailySimpleRow | InventoryDailyClientRow>) => void;
   clientMode?: boolean;
   supportMode?: boolean;
 }) {
   const addRow = () => {
-    onChange([
+    onChange((rows) => [
       ...rows,
       supportMode
         ? { id: uid('support'), concepto: '', detalle: '', responsable: '', observation: '' }
@@ -473,9 +461,9 @@ function SimpleTable({
     ]);
   };
   const patchRow = (id: string, patch: Record<string, string>) => {
-    onChange(rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+    onChange((rows) => rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   };
-  const removeRow = (id: string) => onChange(rows.filter((row) => row.id !== id));
+  const removeRow = (id: string) => onChange((rows) => rows.filter((row) => row.id !== id));
 
   return (
     <div className="rounded-xl border border-slate-100 bg-white p-3">
@@ -491,9 +479,9 @@ function SimpleTable({
           <div key={row.id} className="grid gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2 text-xs sm:grid-cols-5">
             {supportMode ? (
               <>
-                <input value={(row as InventoryDailySimpleRow).concepto || (row as InventoryDailySimpleRow).producto || ''} onChange={(event) => patchRow(row.id, { concepto: event.target.value, producto: event.target.value })} placeholder="Concepto" className="rounded-md border border-slate-200 px-2 py-1" />
-                <input value={(row as InventoryDailySimpleRow).detalle || (row as InventoryDailySimpleRow).observation || ''} onChange={(event) => patchRow(row.id, { detalle: event.target.value, observation: event.target.value })} placeholder="Detalle" className="rounded-md border border-slate-200 px-2 py-1 sm:col-span-2" />
-                <input value={(row as InventoryDailySimpleRow).responsable || (row as InventoryDailySimpleRow).cliente || ''} onChange={(event) => patchRow(row.id, { responsable: event.target.value, cliente: event.target.value })} placeholder="Responsable" className="rounded-md border border-slate-200 px-2 py-1" />
+                <input value={(row as InventoryDailySimpleRow).concepto ?? (row as InventoryDailySimpleRow).producto ?? ''} onChange={(event) => patchRow(row.id, { concepto: event.target.value, producto: event.target.value })} placeholder="Concepto" className="rounded-md border border-slate-200 px-2 py-1" />
+                <input value={(row as InventoryDailySimpleRow).detalle ?? (row as InventoryDailySimpleRow).observation ?? ''} onChange={(event) => patchRow(row.id, { detalle: event.target.value, observation: event.target.value })} placeholder="Detalle" className="rounded-md border border-slate-200 px-2 py-1 sm:col-span-2" />
+                <input value={(row as InventoryDailySimpleRow).responsable ?? (row as InventoryDailySimpleRow).cliente ?? ''} onChange={(event) => patchRow(row.id, { responsable: event.target.value, cliente: event.target.value })} placeholder="Responsable" className="rounded-md border border-slate-200 px-2 py-1" />
               </>
             ) : clientMode ? (
               <>
@@ -506,7 +494,7 @@ function SimpleTable({
                 <input value={(row as InventoryDailySimpleRow).producto || ''} onChange={(event) => patchRow(row.id, { producto: event.target.value })} placeholder="Producto" className="rounded-md border border-slate-200 px-2 py-1" />
                 <input value={(row as InventoryDailySimpleRow).lote || ''} onChange={(event) => patchRow(row.id, { lote: event.target.value })} placeholder="Lote" className="rounded-md border border-slate-200 px-2 py-1" />
                 <input value={(row as InventoryDailySimpleRow).cantidad || ''} onChange={(event) => patchRow(row.id, { cantidad: event.target.value })} placeholder="Cantidad" className="rounded-md border border-slate-200 px-2 py-1" />
-                <input value={(row as InventoryDailySimpleRow).cliente || (row as InventoryDailySimpleRow).destino || ''} onChange={(event) => patchRow(row.id, { cliente: event.target.value, destino: event.target.value })} placeholder="Cliente/destino" className="rounded-md border border-slate-200 px-2 py-1" />
+                <input value={(row as InventoryDailySimpleRow).cliente ?? (row as InventoryDailySimpleRow).destino ?? ''} onChange={(event) => patchRow(row.id, { cliente: event.target.value, destino: event.target.value })} placeholder="Cliente/destino" className="rounded-md border border-slate-200 px-2 py-1" />
               </>
             )}
             <button type="button" onClick={() => removeRow(row.id)} className="inline-flex items-center justify-center rounded-md border border-rose-100 bg-white px-2 py-1 text-rose-600 hover:bg-rose-50">
@@ -526,11 +514,11 @@ function StockControlTable({
   lunarisStockLookup,
 }: {
   rows: InventoryDailyManualStockRow[];
-  onChange: (rows: InventoryDailyManualStockRow[]) => void;
+  onChange: (updater: (rows: InventoryDailyManualStockRow[]) => InventoryDailyManualStockRow[]) => void;
   lunarisStockLookup: Map<string, number>;
 }) {
-  const addRow = () => onChange([...rows, { id: uid('stock'), producto: '', lote: '', bodega: 'CANET', lunaris: '', physical: '', zoho: '', observation: '' }]);
-  const patchRow = (id: string, patch: Partial<InventoryDailyManualStockRow>) => onChange(rows.map((row) => {
+  const addRow = () => onChange((rows) => [...rows, { id: uid('stock'), producto: '', lote: '', bodega: 'CANET', lunaris: '', physical: '', zoho: '', observation: '' }]);
+  const patchRow = (id: string, patch: Partial<InventoryDailyManualStockRow>) => onChange((rows) => rows.map((row) => {
     if (row.id !== id) return row;
     const next = { ...row, ...patch };
     const identityChanged = patch.producto !== undefined || patch.lote !== undefined || patch.bodega !== undefined;
@@ -545,7 +533,7 @@ function StockControlTable({
     );
     return canReplace ? { ...next, lunaris: String(lookupValue) } : next;
   }));
-  const removeRow = (id: string) => onChange(rows.filter((row) => row.id !== id));
+  const removeRow = (id: string) => onChange((rows) => rows.filter((row) => row.id !== id));
   const decorated = rows.map((row) => {
     const lunaris = toNumber(row.lunaris);
     const physical = row.physical || '';
@@ -592,18 +580,18 @@ function StockControlTable({
           <tbody className="divide-y divide-slate-100">
             {decorated.map(({ row, diffPhysical, diffZoho, diffPhysicalZoho }) => (
               <tr key={row.id}>
-                <td className="px-2 py-2"><input value={row.producto || ''} onChange={(event) => patchRow(row.id, { producto: event.target.value })} className="w-28 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
-                <td className="px-2 py-2"><input value={row.lote || ''} onChange={(event) => patchRow(row.id, { lote: event.target.value })} className="w-24 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
-                <td className="px-2 py-2"><input value={row.bodega || ''} onChange={(event) => patchRow(row.id, { bodega: event.target.value })} className="w-24 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
-                <td className="px-2 py-2"><input value={row.lunaris || ''} onChange={(event) => patchRow(row.id, { lunaris: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
-                <td className="px-2 py-2"><input value={row.physical || ''} onChange={(event) => patchRow(row.id, { physical: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Producto · ${row.id}`} value={row.producto || ''} onChange={(event) => patchRow(row.id, { producto: event.target.value })} className="w-28 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Lote · ${row.id}`} value={row.lote || ''} onChange={(event) => patchRow(row.id, { lote: event.target.value })} className="w-24 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Bodega · ${row.id}`} value={row.bodega || ''} onChange={(event) => patchRow(row.id, { bodega: event.target.value })} className="w-24 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Lunaris · ${row.id}`} value={row.lunaris || ''} onChange={(event) => patchRow(row.id, { lunaris: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Físico · ${row.id}`} value={row.physical || ''} onChange={(event) => patchRow(row.id, { physical: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
                 <td className="px-3 py-2 text-center">{diffPhysical !== null && Math.abs(diffPhysical) < 0.000001 ? '✓' : '—'}</td>
-                <td className="px-2 py-2"><input value={row.zoho || ''} onChange={(event) => patchRow(row.id, { zoho: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
+                <td className="px-2 py-2"><input aria-label={`Zoho · ${row.id}`} value={row.zoho || ''} onChange={(event) => patchRow(row.id, { zoho: event.target.value })} className="w-20 rounded-md border border-slate-200 px-2 py-1 font-semibold" /></td>
                 <td className="px-3 py-2 text-center">{diffZoho !== null && Math.abs(diffZoho) < 0.000001 ? '✓' : '—'}</td>
                 <td className={classNames('px-3 py-2 font-black', diffClass(diffPhysical))}>{formatDiff(diffPhysical)}</td>
                 <td className={classNames('px-3 py-2 font-black', diffClass(diffZoho))}>{formatDiff(diffZoho)}</td>
                 <td className={classNames('px-3 py-2 font-black', diffClass(diffPhysicalZoho))}>{formatDiff(diffPhysicalZoho)}</td>
-                <td className="px-2 py-2"><input value={row.observation || ''} onChange={(event) => patchRow(row.id, { observation: event.target.value })} placeholder="Observación" className="w-32 rounded-md border border-slate-200 px-2 py-1" /></td>
+                <td className="px-2 py-2"><input aria-label={`Observación · ${row.id}`} value={row.observation || ''} onChange={(event) => patchRow(row.id, { observation: event.target.value })} placeholder="Observación" className="w-32 rounded-md border border-slate-200 px-2 py-1" /></td>
                 <td className="px-2 py-2">
                   <button type="button" onClick={() => removeRow(row.id)} className="rounded-md border border-rose-100 px-2 py-1 text-rose-600 hover:bg-rose-50"><Trash2 size={14} /></button>
                 </td>
@@ -664,18 +652,6 @@ export default function InventoryDailyEventsPage() {
   const currentUserName = currentUser?.name || '';
   const stockRows = getStockRows(currentReport);
   const stockDiffs = countStockDifferences(stockRows);
-  const [notesDraft, setNotesDraft] = useState(currentReport?.notes || '');
-  const notesDirty = React.useRef(false);
-  const notesReportId = React.useRef(currentReport?.id);
-
-  React.useEffect(() => {
-    if (notesReportId.current !== currentReport?.id || !notesDirty.current) {
-      setNotesDraft(currentReport?.notes || '');
-      notesDirty.current = false;
-      notesReportId.current = currentReport?.id;
-    }
-  }, [currentReport?.id, currentReport?.notes]);
-
   const handleCreate = () => {
     createEventForDate(selectedDateKey);
   };
@@ -724,6 +700,7 @@ export default function InventoryDailyEventsPage() {
                 <button
                   type="button"
                   onClick={handleCreateFresh}
+                  disabled={loading || !!persistence.syncError}
                   className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-white px-4 py-2 text-sm font-black text-teal-700 shadow-sm hover:bg-teal-50"
                 >
                   <Plus size={16} />
@@ -742,6 +719,7 @@ export default function InventoryDailyEventsPage() {
               <button
                 type="button"
                 onClick={handleCreateFresh}
+                  disabled={loading || !!persistence.syncError}
                 className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-black text-white shadow-sm hover:bg-teal-800"
               >
                 <CalendarClock size={16} />
@@ -752,7 +730,9 @@ export default function InventoryDailyEventsPage() {
         </div>
       </section>
 
-      <SharedSaveStatus persistence={persistence} />
+      <div className="sticky top-16 z-20 bg-white shadow-sm">
+        <SharedSaveStatus persistence={persistence} />
+      </div>
       <InventoryDailyRecovery key={selectedDateKey} dateKey={selectedDateKey} onRestore={restoreReport} />
 
       <details className="rounded-2xl border border-slate-200 bg-white shadow-sm" open>
@@ -813,7 +793,7 @@ export default function InventoryDailyEventsPage() {
 
         {!currentReport ? (
           <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-sm font-semibold text-slate-600">
-            No hay control para esta fecha todavía. Crea el control para cargar la plantilla y activar las tres revisiones.
+            {loading ? 'Cargando control…' : persistence.syncError ? 'Esperando conexión para cargar el control de esta fecha.' : 'No hay control para esta fecha todavía. Crea el control para cargar la plantilla y activar las tres revisiones.'}
           </div>
         ) : (
           <div className="mt-5 space-y-5">
@@ -880,18 +860,11 @@ export default function InventoryDailyEventsPage() {
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
               <div className="flex items-center justify-between gap-3">
                 <h3 className="text-sm font-black uppercase tracking-[0.14em] text-slate-600">Notas del evento</h3>
-                <button
-                  type="button"
-                  onClick={() => { notesDirty.current = false; updateNotes(selectedDateKey, notesDraft); }}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-700 hover:bg-slate-100"
-                >
-                  <Save size={14} />
-                  Guardar notas
-                </button>
+                <span className="text-xs text-slate-500">Guardado automático</span>
               </div>
               <textarea
-                value={notesDraft}
-                onChange={(event) => { notesDirty.current = true; setNotesDraft(event.target.value); }}
+                value={currentReport.notes || ''}
+                onChange={(event) => updateNotes(selectedDateKey, event.target.value)}
                 placeholder="Observaciones generales del evento diario"
                 className="mt-3 min-h-[78px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700"
               />
@@ -905,7 +878,7 @@ export default function InventoryDailyEventsPage() {
                   reviewerKey={reviewerKey}
                   currentUserName={currentUserName}
                   isAdmin={!!currentUser?.isAdmin}
-                  onSave={(status, comment) => updateReview(selectedDateKey, reviewerKey, status, comment)}
+                  onChange={(patch) => updateReview(selectedDateKey, reviewerKey, patch)}
                 />
               ))}
             </div>

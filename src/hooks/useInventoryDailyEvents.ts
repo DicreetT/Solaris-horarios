@@ -233,7 +233,7 @@ const normalizeReviews = (value: unknown): Record<InventoryDailyReviewerKey, Inv
       responsibility: item.responsibility,
       reviewerId: clean(current.reviewerId) || defaults[item.key].reviewerId,
       status,
-      comment: clean(current.comment),
+      comment: String(current.comment ?? ''),
       reviewedAt: clean(current.reviewedAt),
       reviewedBy: clean(current.reviewedBy),
     };
@@ -245,13 +245,13 @@ const normalizeSimpleRows = (rows: unknown): InventoryDailySimpleRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
     ...row,
     id: clean(row?.id) || uid(`row_${index}`),
-    producto: clean(row?.producto),
-    lote: clean(row?.lote),
-    cantidad: clean(row?.cantidad),
-    cliente: clean(row?.cliente),
-    origen: clean(row?.origen),
-    destino: clean(row?.destino),
-    observation: clean(row?.observation),
+    producto: String(row?.producto ?? ''),
+    lote: String(row?.lote ?? ''),
+    cantidad: String(row?.cantidad ?? ''),
+    cliente: String(row?.cliente ?? ''),
+    origen: String(row?.origen ?? ''),
+    destino: String(row?.destino ?? ''),
+    observation: String(row?.observation ?? ''),
   }))
 );
 
@@ -259,10 +259,10 @@ const normalizeClientRows = (rows: unknown): InventoryDailyClientRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
     ...row,
     id: clean(row?.id) || uid(`client_${index}`),
-    cliente: clean(row?.cliente),
-    pedidos: clean(row?.pedidos),
-    productos: clean(row?.productos),
-    observation: clean(row?.observation),
+    cliente: String(row?.cliente ?? ''),
+    pedidos: String(row?.pedidos ?? ''),
+    productos: String(row?.productos ?? ''),
+    observation: String(row?.observation ?? ''),
   }))
 );
 
@@ -270,15 +270,15 @@ const normalizeStockRows = (rows: unknown): InventoryDailyManualStockRow[] => (
   (Array.isArray(rows) ? rows : []).map((row: any, index) => ({
     ...row,
     id: clean(row?.id) || uid(`stock_${index}`),
-    producto: clean(row?.producto),
-    lote: clean(row?.lote),
-    bodega: clean(row?.bodega),
-    lunaris: clean(row?.lunaris),
-    physical: clean(row?.physical),
+    producto: String(row?.producto ?? ''),
+    lote: String(row?.lote ?? ''),
+    bodega: String(row?.bodega ?? ''),
+    lunaris: String(row?.lunaris ?? ''),
+    physical: String(row?.physical ?? ''),
     physicalOk: !!row?.physicalOk,
-    zoho: clean(row?.zoho),
+    zoho: String(row?.zoho ?? ''),
     zohoOk: !!row?.zohoOk,
-    observation: clean(row?.observation),
+    observation: String(row?.observation ?? ''),
   }))
 );
 
@@ -309,7 +309,7 @@ export const normalizeInventoryDailyState = (value: unknown): InventoryDailyStat
         },
         rows: report?.rows && typeof report.rows === 'object' ? report.rows : {},
         attachments: Array.isArray(report?.attachments) ? report.attachments : [],
-        notes: clean(report?.notes),
+        notes: String(report?.notes ?? ''),
         manualSections: report?.manualSections && typeof report.manualSections === 'object' ? report.manualSections : {},
         manualTables: {
           ...manualTables,
@@ -752,8 +752,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
   const updateReview = (
     dateKey: string,
     reviewerKey: InventoryDailyReviewerKey,
-    status: InventoryDailyReviewStatus,
-    comment: string,
+    patch: Partial<Pick<InventoryDailyReview, 'status' | 'comment'>>,
   ) => {
     upsertReport(dateKey, (current) => {
       const base = current || buildReport(dateKey, inventorySnapshot, dispatchArchive, inventoryMovements, currentUserId);
@@ -764,8 +763,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
           ...reviews,
           [reviewerKey]: {
             ...reviews[reviewerKey],
-            status,
-            comment,
+            ...patch,
             reviewedAt: nowIso(),
             reviewedBy: currentUserId || '',
           },
@@ -785,14 +783,15 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     }));
   };
 
-  const updateManualTable = (
+  const updateManualTable = <T extends InventoryDailySimpleRow | InventoryDailyClientRow | InventoryDailyManualStockRow>(
     dateKey: string,
     table: keyof NonNullable<InventoryDailyReport['manualTables']>,
-    rows: Array<InventoryDailySimpleRow | InventoryDailyClientRow | InventoryDailyManualStockRow>,
+    updater: (rows: T[]) => T[],
   ) => {
     upsertReport(dateKey, (current) => {
       const base = current || buildReport(dateKey, inventorySnapshot, dispatchArchive, inventoryMovements, currentUserId);
       const manualTables = base.manualTables || {};
+      const rows = updater((manualTables[table] || []) as T[]);
       const nextStock = table === 'stock' ? normalizeStockRows(rows) : normalizeStockRows(manualTables.stock);
       return {
         ...base,

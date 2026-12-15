@@ -64,6 +64,7 @@ const stockAreaSidebarItem: RoleSidebarItem = {
 
 const commonRoleItems: RoleSidebarItem[] = [
     { path: '/inicio-roles', label: 'Mi espacio', icon: PanelsTopLeft },
+    { path: '/eventos-inventario', label: 'Evento diario inventario', icon: CalendarClock },
     { path: '/checklist', label: 'Checklist diario', icon: ClipboardCheck },
     { path: '/tasks', label: 'Tareas', icon: CheckSquare },
     { path: '/mentions', label: 'Menciones para mí', icon: AtSign },
@@ -109,7 +110,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/despachos', label: 'Despachos', icon: Truck },
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
-        { path: '/eventos-inventario', label: 'Evento inventario', icon: CalendarClock },
         { path: '/formacion-ventas?view=commercial', label: 'Cuaderno comercial', icon: MessageSquareText },
         { path: '/formacion-ventas?view=faqs', label: 'Preguntas frecuentes', icon: BookOpen },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
@@ -129,7 +129,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/albaranes', label: 'Incidencias producto/lote', icon: AlertCircle },
         { path: '/despachos', label: 'Despachos', icon: Truck },
-        { path: '/eventos-inventario', label: 'Evento diario inventario', icon: CalendarClock },
         {
             path: '/facturacion?tab=cash',
             label: 'Efectivo nave',
@@ -143,7 +142,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
             isActive: (pathname, search) => pathname === '/time-tracking' && new URLSearchParams(search).get('view') === 'vacations' },
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
-        { path: '/eventos-inventario', label: 'Evento inventario', icon: CalendarClock },
         { path: '/facturacion', label: 'Facturación', icon: ReceiptText },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
         { path: '/finanzas-operativas?view=costes', label: 'Proyectos costes', icon: BriefcaseBusiness },
@@ -161,7 +159,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
     fer: [
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
-        { path: '/eventos-inventario', label: 'Evento diario inventario', icon: CalendarClock },
         {
             path: '/facturacion?tab=cash',
             label: 'Efectivo nave',

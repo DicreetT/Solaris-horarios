@@ -82,3 +82,47 @@ test('same-millisecond edits keep the last local edit, including clearing a cell
  const second=edit(first,'10',r=>r.manualTables.stock[0].physical='');
  assert.equal(merge(first,second).reports[0].manualTables.stock[0].physical,'');
 });
+
+test('normalization preserves spaces and line breaks while editing either inventory screen', () => {
+ const { normalizeInventoryDailyState: normalize } = load('src/hooks/useInventoryDailyEvents.ts', {'../constants':{USERS:[]}});
+ const source=fs.readFileSync('src/pages/Dashboard.tsx','utf8');
+ const normalizers=source.slice(source.indexOf('const newManualRowId'),source.indexOf('function Dashboard()'));
+ const dashboard=new Function('clean','uid','normalizeAttachmentsList',ts.transpileModule(normalizers,{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText+'; return normalizeDailyInventoryControlState;')(x=>String(x??'').trim(),()=> 'generated',x=>x||[]);
+ const base=state();base.reports[0].notes='Incidencia pendiente \n';base.reports[0].manualTables.stock[0].observation='Revisar lote ';base.reports[0].reviews.heidy={status:'issue',comment:'Faltan seis unidades \n'};
+ for(const normalized of [normalize(dashboard(base)),dashboard(normalize(base))]){
+  assert.equal(normalized.reports[0].notes,'Incidencia pendiente \n');
+  assert.equal(normalized.reports[0].manualTables.stock[0].observation,'Revisar lote ');
+  assert.equal(normalized.reports[0].reviews.heidy.comment,'Faltan seis unidades \n');
+ }
+});
+
+test('a callback from an older render patches the latest row and review without replacing remote fields',()=>{
+ let current=state();
+ const hook=load('src/hooks/useInventoryDailyEvents.ts',{
+  react:{useMemo:fn=>fn()},'../constants':{USERS:[]},
+  '../utils/inventoryDailyMerge':{stampInventoryDailyChanges:stamp,mergeInventoryDailyStates:merge},
+  './useInventoryMovementsDB':{useInventoryMovementsDB:()=>[[]]},
+  './useSharedJsonState':{useSharedJsonState:(key,fallback)=>key==='daily_inventory_control_events_v1'?[current,update=>{current=update(current)},false,{}]:[fallback]},
+ });
+ const editor=hook.useInventoryDailyEvents('heidy');
+ current=edit(current,'10',r=>{r.manualTables.stock[0].physical='1185';r.reviews.heidy={status:'issue',comment:'Revisar'};});
+ editor.updateManualTable('2026-11-05','stock',rows=>rows.map(row=>({...row,zoho:'1184'})));
+ editor.updateReview('2026-11-05','heidy',{comment:'Falta una unidad'});
+ assert.equal(current.reports[0].manualTables.stock[0].physical,'1185');
+ assert.equal(current.reports[0].manualTables.stock[0].zoho,'1184');
+ assert.equal(current.reports[0].reviews.heidy.status,'issue');
+ assert.equal(current.reports[0].reviews.heidy.comment,'Falta una unidad');
+});
+
+test('calendar editor respects intentional empty fields and deleted tables instead of restoring legacy aliases',()=>{
+ const source=fs.readFileSync('src/pages/Dashboard.tsx','utf8');
+ const normalizers=source.slice(source.indexOf('const newManualRowId'),source.indexOf('function Dashboard()'));
+ const normalize=new Function('clean','uid','normalizeAttachmentsList',ts.transpileModule(normalizers,{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText+'; return normalizeDailyInventoryControlState;')(x=>String(x??'').trim(),()=> 'generated',x=>x||[]);
+ const base=state();const report=base.reports[0];
+ report.manualTables.support=[{id:'s',concepto:'',producto:'old',detalle:'',observation:'old',responsable:'',cliente:'old'}];
+ report.manualTables.stock=[];report.manualSections={stock:'Old stock row',shipments:'New line \n'};
+ const result=normalize(base).reports[0];
+ assert.equal(result.manualTables.support[0].concepto,'');assert.equal(result.manualTables.support[0].detalle,'');assert.equal(result.manualTables.support[0].responsable,'');
+ assert.deepEqual(result.manualTables.stock,[]);
+ assert.equal(result.manualSections.shipments,'New line \n');
+});

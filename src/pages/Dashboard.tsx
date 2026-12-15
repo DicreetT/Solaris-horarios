@@ -457,15 +457,15 @@ const normalizeManualMovementRows = (value: unknown, section: string): DailyManu
     const row = {
         ...raw,
         id: clean(raw?.id) || newManualRowId(section),
-        tipo: clean(raw?.tipo),
-        producto: clean(raw?.producto),
-        lote: clean(raw?.lote),
-        cantidad: clean(raw?.cantidad),
-        cliente: clean(raw?.cliente),
-        origen: clean(raw?.origen),
-        destino: clean(raw?.destino),
-        bodega: clean(raw?.bodega),
-        observacion: clean(raw?.observacion),
+        tipo: String(raw?.tipo ?? ''),
+        producto: String(raw?.producto ?? ''),
+        lote: String(raw?.lote ?? ''),
+        cantidad: String(raw?.cantidad ?? ''),
+        cliente: String(raw?.cliente ?? ''),
+        origen: String(raw?.origen ?? ''),
+        destino: String(raw?.destino ?? ''),
+        bodega: String(raw?.bodega ?? ''),
+        observacion: String(raw?.observacion ?? ''),
     };
     return [row];
 });
@@ -476,8 +476,8 @@ const normalizeManualClientRows = (value: unknown): DailyManualClientRow[] => (
     const row = {
         ...raw,
         id: clean(raw?.id) || newManualRowId('client'),
-        cliente: clean(raw?.cliente || raw?.name),
-        observacion: clean(raw?.observacion || raw?.note),
+        cliente: String(raw?.cliente ?? raw?.name ?? ''),
+        observacion: String(raw?.observacion ?? raw?.note ?? ''),
     };
     return [row];
 });
@@ -488,9 +488,9 @@ const normalizeManualSupportRows = (value: unknown): DailyManualSupportRow[] => 
     const row = {
         ...raw,
         id: clean(raw?.id) || newManualRowId('support'),
-        concepto: clean(raw?.concepto || raw?.producto),
-        detalle: clean(raw?.detalle || raw?.observation),
-        responsable: clean(raw?.responsable || raw?.cliente),
+        concepto: String(raw?.concepto ?? raw?.producto ?? ''),
+        detalle: String(raw?.detalle ?? raw?.observation ?? ''),
+        responsable: String(raw?.responsable ?? raw?.cliente ?? ''),
     };
     return [row];
 });
@@ -501,15 +501,15 @@ const normalizeManualStockRows = (value: unknown): DailyManualStockRow[] => (
     const row = {
         ...raw,
         id: clean(raw?.id) || newManualRowId('stock'),
-        producto: clean(raw?.producto),
-        lote: clean(raw?.lote),
-        bodega: clean(raw?.bodega),
-        lunaris: clean(raw?.lunaris),
-        physical: clean(raw?.physical),
+        producto: String(raw?.producto ?? ''),
+        lote: String(raw?.lote ?? ''),
+        bodega: String(raw?.bodega ?? ''),
+        lunaris: String(raw?.lunaris ?? ''),
+        physical: String(raw?.physical ?? ''),
         physicalOk: !!raw?.physicalOk,
-        zoho: clean(raw?.zoho),
+        zoho: String(raw?.zoho ?? ''),
         zohoOk: !!raw?.zohoOk,
-        observation: clean(raw?.observation || raw?.observacion),
+        observation: String(raw?.observation ?? raw?.observacion ?? ''),
     };
     return [row];
 });
@@ -548,12 +548,12 @@ const normalizeManualTables = (value: unknown, sections?: DailyInventoryControlR
     const support = normalizeManualSupportRows(raw.support);
     const stock = normalizeManualStockRows(raw.stock);
     return {
-        shipments: shipments.length > 0 ? shipments : fallback.shipments,
-        clients: clients.length > 0 ? clients : fallback.clients,
-        transfers: transfers.length > 0 ? transfers : fallback.transfers,
-        assemblies: assemblies.length > 0 ? assemblies : fallback.assemblies,
-        support: support.length > 0 ? support : fallback.support,
-        stock: stock.length > 0 ? stock : fallback.stock,
+        shipments: Array.isArray(raw.shipments) ? shipments : fallback.shipments,
+        clients: Array.isArray(raw.clients) ? clients : fallback.clients,
+        transfers: Array.isArray(raw.transfers) ? transfers : fallback.transfers,
+        assemblies: Array.isArray(raw.assemblies) ? assemblies : fallback.assemblies,
+        support: Array.isArray(raw.support) ? support : fallback.support,
+        stock: Array.isArray(raw.stock) ? stock : fallback.stock,
     };
 };
 
@@ -570,11 +570,11 @@ const normalizeDailyInventoryControlState = (value: unknown): DailyInventoryCont
             .map((report: any) => {
                 const manualSections = report?.manualSections && typeof report.manualSections === 'object'
                     ? {
-                        shipments: clean(report.manualSections.shipments),
-                        clients: clean(report.manualSections.clients),
-                        transfers: clean(report.manualSections.transfers),
-                        assemblies: clean(report.manualSections.assemblies),
-                        stock: clean(report.manualSections.stock),
+                        shipments: String(report.manualSections.shipments ?? ''),
+                        clients: String(report.manualSections.clients ?? ''),
+                        transfers: String(report.manualSections.transfers ?? ''),
+                        assemblies: String(report.manualSections.assemblies ?? ''),
+                        stock: String(report.manualSections.stock ?? ''),
                     }
                     : undefined;
                 return {
@@ -590,7 +590,7 @@ const normalizeDailyInventoryControlState = (value: unknown): DailyInventoryCont
                 },
                 rows: report?.rows && typeof report.rows === 'object' ? report.rows : {},
                 attachments: normalizeAttachmentsList(report?.attachments),
-                notes: clean(report?.notes),
+                notes: String(report?.notes ?? ''),
                 manualSections,
                 manualTables: normalizeManualTables(report?.manualTables, manualSections),
                 snapshot: report?.snapshot && typeof report.snapshot === 'object'
