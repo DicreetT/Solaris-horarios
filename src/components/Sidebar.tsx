@@ -62,6 +62,10 @@ const stockAreaSidebarItem: RoleSidebarItem = {
     },
 };
 
+const traceabilitySidebarItem: RoleSidebarItem = {
+    path: '/dossier-trazabilidad', label: 'Trazabilidad', icon: ShieldCheck,
+};
+
 const commonRoleItems: RoleSidebarItem[] = [
     { path: '/inicio-roles', label: 'Mi espacio', icon: PanelsTopLeft },
     { path: '/eventos-inventario', label: 'Evento diario inventario', icon: CalendarClock },
@@ -103,7 +107,7 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
         { path: '/formacion-ventas?view=direction', label: 'Formación', icon: BookOpen },
-        { path: '/dossier-trazabilidad', label: 'Trazabilidad', icon: ShieldCheck },
+        traceabilitySidebarItem,
         { path: '/facturacion', label: 'Facturación a pagar', icon: ReceiptText },
     ],
     itzi: [
@@ -117,15 +121,8 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
     ],
     anabella: [
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
-        {
-            path: '/inventory?view=canet',
-            label: 'Stock',
-            icon: Boxes,
-            isActive: (pathname, search) => {
-                const params = new URLSearchParams(search);
-                return pathname === '/inventory' && params.get('view') === 'canet' && !params.get('tab');
-            },
-        },
+        stockAreaSidebarItem,
+        traceabilitySidebarItem,
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/albaranes', label: 'Incidencias producto/lote', icon: AlertCircle },
         { path: '/despachos', label: 'Despachos', icon: Truck },

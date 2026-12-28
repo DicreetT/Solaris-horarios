@@ -25,6 +25,8 @@ import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
 import { FileUploader, type Attachment } from '../components/FileUploader';
 import { useSharedJsonState } from '../hooks/useSharedJsonState';
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
+import { mergeInventoryFields, stampInventoryFields } from '../utils/inventoryDailyMerge';
 import { emitSuccessFeedback } from '../utils/uiFeedback';
 import canetSeed from '../data/inventory_seed.json';
 
@@ -543,7 +545,7 @@ function safePdfText(value: unknown) {
 
 export default function TraceabilityDossierPage() {
   const { currentUser } = useAuth();
-  const [state, setState, loading] = useSharedJsonState<TraceabilityState>(
+  const [state, updateDossier, loading, dossierSave] = useSharedJsonState<TraceabilityState>(
     TRACEABILITY_STATE_KEY,
     EMPTY_STATE,
     {
@@ -552,8 +554,9 @@ export default function TraceabilityDossierPage() {
       pollIntervalMs: 4000,
       protectFromEmptyOverwrite: true,
       preferRemoteSnapshot: true,
-      mergeBeforePersist: true,
-      mergeIncomingWithLocal: false,
+      optimisticConcurrency: true,
+      mergeIncomingWithLocal: true,
+      mergeStrategy: mergeInventoryFields,
     },
   );
   const [canetProductos] = useSharedJsonState<GenericRow[]>(
@@ -567,18 +570,38 @@ export default function TraceabilityDossierPage() {
       preferRemoteSnapshot: true,
     },
   );
-  const [canetLotes, setCanetLotes, canetLotesLoading] = useSharedJsonState<GenericRow[]>(
+  const [canetLotes, setCanetLotes, canetLotesLoading, canetSave] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_lotes_v1',
-    (canetSeed as any).lotes as GenericRow[],
+    [],
     {
       userId: currentUser?.id,
-      initializeIfMissing: true,
+      initializeIfMissing: false,
       protectFromEmptyOverwrite: true,
-      mergeBeforePersist: true,
+      optimisticConcurrency: true,
+      mergeIncomingWithLocal: false,
       preferRemoteSnapshot: true,
       mergeStrategy: mergeCanetLotesForDossier,
     },
   );
+
+  const setState = (edit: (previous: TraceabilityState) => TraceabilityState) => {
+    updateDossier((previous) => {
+      // Unversioned dossiers share one baseline, even if two users open them
+      // before either has saved. Only the edited fields get a new timestamp.
+      const base = { _fieldVersionBase: new Date(0).toISOString(), ...previous };
+      return stampInventoryFields(base, edit(previous));
+    });
+  };
+
+  const confirmSave = async (message: string) => {
+    try {
+      await Promise.all([dossierSave.flush(), canetSave.flush()]);
+    } catch {
+      // SharedSaveStatus shows which save failed and offers a retry.
+      return;
+    }
+    emitSuccessFeedback(message);
+  };
 
   const normalized = useMemo(() => normalizeState(state), [state]);
   const [query, setQuery] = useState('');
@@ -840,7 +863,7 @@ export default function TraceabilityDossierPage() {
   );
 
   useEffect(() => {
-    if (loading || canetLotesLoading || dossierMasterLotRows.length === 0) return;
+    if (loading || canetLotesLoading || dossierSave.syncError || canetSave.syncError || dossierMasterLotRows.length === 0) return;
 
     setCanetLotes((prev) => {
       const rows = Array.isArray(prev) ? prev : [];
@@ -881,7 +904,7 @@ export default function TraceabilityDossierPage() {
 
       return changed ? nextRows : prev;
     });
-  }, [canetLotesLoading, canetLotesSignature, dossierMasterLotRows, loading, setCanetLotes]);
+  }, [canetLotesLoading, canetLotesSignature, canetSave.syncError, dossierMasterLotRows, dossierSave.syncError, loading, setCanetLotes]);
 
   const scrollToDossierBlock = (id: string) => {
     if (typeof document === 'undefined') return;
@@ -948,7 +971,7 @@ export default function TraceabilityDossierPage() {
     setExpandedSupplierIds((prev) => Array.from(new Set([...prev, supplier.id])));
     setExpandedProductIds((prev) => Array.from(new Set([...prev, productKeyFor(supplier.id, linkedProduct.id)])));
     setProductDraft(emptyProductFormDraft());
-    emitSuccessFeedback('Proveedor asociado al producto.');
+    confirmSave('Proveedor asociado al producto.');
   };
 
   const addSupplier = () => {
@@ -973,7 +996,7 @@ export default function TraceabilityDossierPage() {
     setExpandedSupplierIds((prev) => Array.from(new Set([...prev, nextSupplier.id])));
     setEntryDraft((prev) => ({ ...prev, supplierId: nextSupplier.id }));
     setSupplierDraft(emptySupplierFormDraft());
-    emitSuccessFeedback('Proveedor creado.');
+    confirmSave('Proveedor creado.');
   };
 
   const addInternalSupplier = () => {
@@ -1012,7 +1035,7 @@ export default function TraceabilityDossierPage() {
       setSelectedSupplierId(existing.id);
       setExpandedSupplierIds((prev) => Array.from(new Set([...prev, existing.id])));
       setEntryDraft((prev) => ({ ...prev, supplierId: existing.id }));
-      emitSuccessFeedback('Solaris interno asociado.');
+      confirmSave('Solaris interno asociado.');
       return;
     }
     const now = new Date().toISOString();
@@ -1058,7 +1081,7 @@ export default function TraceabilityDossierPage() {
       supplierProductId: internalSupplier.products[0].id,
       stage: 'acondicionamiento',
     }));
-    emitSuccessFeedback('Solaris interno añadido como responsable.');
+    confirmSave('Solaris interno añadido como responsable.');
   };
 
   const addSupplierProduct = (supplierOverride?: Supplier) => {
@@ -1105,7 +1128,7 @@ export default function TraceabilityDossierPage() {
     setExpandedProductIds((prev) => Array.from(new Set([...prev, productKeyFor(supplier.id, nextProduct.id)])));
     setExpandedCreateBlockIds((prev) => prev.filter((id) => id !== documentBlockKeyFor('create-product', supplier.id)));
     setProductDraft(emptyProductFormDraft());
-    emitSuccessFeedback('Producto del proveedor guardado.');
+    confirmSave('Producto del proveedor guardado.');
   };
 
   const addLot = () => {
@@ -1253,7 +1276,7 @@ export default function TraceabilityDossierPage() {
     setExpandedLotIds((prev) => Array.from(new Set([...prev, nextLot.id])));
     setLotDraft(emptyLotFormDraft(selectedProduct?.label || ''));
     setLotProviderDrafts([emptyGuidedLotProviderDraft()]);
-    emitSuccessFeedback('Lote final creado.');
+    confirmSave('Lote final creado.');
   };
 
   const addProviderToGuidedLot = () => {
@@ -1331,7 +1354,7 @@ export default function TraceabilityDossierPage() {
     });
     setGuidedLotProviderDraft(emptyGuidedLotProviderDraft());
     setSelectedSupplierId(supplier.id);
-    emitSuccessFeedback('Proveedor asociado al lote.');
+    confirmSave('Proveedor asociado al lote.');
   };
 
   const addSupplierProductLot = (supplier: Supplier, product: SupplierProduct) => {
@@ -1435,7 +1458,7 @@ export default function TraceabilityDossierPage() {
       [draftKeyFor(supplier.id, product.id)]: emptySupplierLotDraft(product.name),
     }));
     setSelectedGuidedLotId(nextLotId);
-    emitSuccessFeedback(existingLot ? 'Entrada añadida al lote existente.' : 'Lote final creado.');
+    confirmSave(existingLot ? 'Entrada añadida al lote existente.' : 'Lote final creado.');
   };
 
   const addEntry = () => {
@@ -1483,7 +1506,7 @@ export default function TraceabilityDossierPage() {
       notes: '',
       attachments: emptyAttachments(),
     });
-    emitSuccessFeedback('Entrada documental añadida al lote.');
+    confirmSave('Entrada documental añadida al lote.');
   };
 
   const addAnalysis = () => {
@@ -1516,7 +1539,7 @@ export default function TraceabilityDossierPage() {
       };
     });
     setAnalysisDraft({ title: '', date: '', result: '', notes: '', attachments: [] });
-    emitSuccessFeedback('Análisis del lote adjuntado.');
+    confirmSave('Análisis del lote adjuntado.');
   };
 
   const deleteEntry = (entryId: string) => {
@@ -1580,7 +1603,7 @@ export default function TraceabilityDossierPage() {
     });
     setEditingSupplierId('');
     setSupplierEditDraft(emptySupplierFormDraft());
-    emitSuccessFeedback('Proveedor editado.');
+    confirmSave('Proveedor editado.');
   };
 
   const deleteSupplier = (supplier: Supplier) => {
@@ -1602,7 +1625,7 @@ export default function TraceabilityDossierPage() {
       };
     });
     if (selectedSupplierId === supplier.id) setSelectedSupplierId('');
-    emitSuccessFeedback('Proveedor eliminado.');
+    confirmSave('Proveedor eliminado.');
   };
 
   const editSupplierProduct = (supplier: Supplier, product: SupplierProduct) => {
@@ -1658,7 +1681,7 @@ export default function TraceabilityDossierPage() {
     });
     setEditingProductKey('');
     setProductEditDraft(emptyProductFormDraft());
-    emitSuccessFeedback('Suministro editado.');
+    confirmSave('Suministro editado.');
   };
 
   const deleteSupplierProduct = (supplier: Supplier, product: SupplierProduct) => {
@@ -1688,7 +1711,7 @@ export default function TraceabilityDossierPage() {
         })),
       };
     });
-    emitSuccessFeedback('Suministro eliminado.');
+    confirmSave('Suministro eliminado.');
   };
 
   const editLot = (lot: FinalLot, supplier: Supplier, product: SupplierProduct, entry?: TraceabilityEntry) => {
@@ -1773,7 +1796,7 @@ export default function TraceabilityDossierPage() {
     setEditingLotId('');
     setLotEditContext(null);
     setLotEditDraft(emptySupplierLotDraft());
-    emitSuccessFeedback('Lote editado.');
+    confirmSave('Lote editado.');
   };
 
   const startGuidedLotEdit = (lot: FinalLot) => {
@@ -1910,7 +1933,7 @@ export default function TraceabilityDossierPage() {
     setGuidedLotEditDraft(emptyLotFormDraft(selectedProduct?.label || ''));
     if (nextProductCode) setSelectedProductKey(nextProductCode);
     setSelectedGuidedLotId(currentLot.id);
-    emitSuccessFeedback('Lote editado y sincronizado con maestros.');
+    confirmSave('Lote editado y sincronizado con maestros.');
   };
 
   const startLotProviderEntryEdit = (entry: TraceabilityEntry) => {
@@ -2002,7 +2025,7 @@ export default function TraceabilityDossierPage() {
     });
     setEditingLotProviderEntryId('');
     setLotProviderEditDraft(emptyGuidedLotProviderDraft());
-    emitSuccessFeedback('Proveedor del lote editado.');
+    confirmSave('Proveedor del lote editado.');
   };
 
   const deleteLotProviderEntry = (lot: FinalLot, entry: TraceabilityEntry) => {
@@ -2020,7 +2043,7 @@ export default function TraceabilityDossierPage() {
           : item),
       };
     });
-    emitSuccessFeedback('Proveedor quitado del lote.');
+    confirmSave('Proveedor quitado del lote.');
   };
 
   const deleteLot = (lot: FinalLot) => {
@@ -2042,7 +2065,7 @@ export default function TraceabilityDossierPage() {
         return !(sameLot && clean(row?.origen_dossier_trazabilidad).toUpperCase() === 'SI');
       });
     });
-    emitSuccessFeedback('Lote eliminado.');
+    confirmSave('Lote eliminado.');
   };
 
   const deleteAnalysis = (analysisId: string) => {
@@ -2239,6 +2262,20 @@ export default function TraceabilityDossierPage() {
   return (
     <div className="min-h-screen bg-slate-50">
       <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 md:px-6">
+        {(loading || canetLotesLoading) && <p role="status">Cargando trazabilidad y lotes de Canet…</p>}
+        <div className="sticky top-2 z-20 grid gap-2 empty:hidden md:grid-cols-2">
+          {[
+            { label: 'Dossier de trazabilidad', save: dossierSave },
+            { label: 'Lotes de Canet', save: canetSave },
+          ].map(({ label, save }) => (
+            (save.status !== 'idle' || save.syncError) && (
+              <section key={label} aria-label={label} className="rounded-xl border bg-white p-2 shadow-sm">
+                <h2 className="mb-1 text-xs font-bold text-slate-800">{label}</h2>
+                <SharedSaveStatus persistence={save} />
+              </section>
+            )
+          ))}
+        </div>
         <div className="rounded-2xl border border-teal-100 bg-white p-5 shadow-sm">
           <p className="text-xs font-black uppercase tracking-[0.22em] text-teal-700">Centro de mando / Operación</p>
           <h1 className="mt-1 text-2xl font-black text-slate-950">Dossier trazabilidad</h1>
@@ -2583,7 +2620,7 @@ export default function TraceabilityDossierPage() {
                         </div>
                       )}
                     </div>
-                    <button type="button" onClick={addLot} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
+                    <button type="button" onClick={addLot} disabled={loading || canetLotesLoading || !!dossierSave.syncError || !!canetSave.syncError} className="disabled:opacity-50 mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
                       <Plus size={16} />
                       Crear lote
                     </button>

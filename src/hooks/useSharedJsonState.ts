@@ -985,11 +985,13 @@ export function useSharedJsonState<T>(
       const ownDraft = optimisticConcurrency
         ? writeSharedJsonDraft(browserDraftStorage(), key, editorIdRef.current, writeVersion, next) : undefined;
       const acknowledgedDrafts = ownDraft ? [...drafts, ownDraft] : drafts;
+      // Pending drafts are independent of whether the normal read cache is enabled.
+      if (optimisticConcurrency) setLocalDraftSaved(!!ownDraft);
       // Migrate the older single-cache pending flag only after the draft is durable.
       if (ownDraft && legacyDraft !== undefined) safeWriteLocal(pendingCacheKey, false);
       if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
         const cached = safeWriteLocal(localCacheKeyRef.current, next);
-        setLocalDraftSaved(optimisticConcurrency ? !!ownDraft : cached);
+        if (!optimisticConcurrency) setLocalDraftSaved(cached);
       }
       retryVersionRef.current = writeVersion;
       retryAttemptRef.current = 0;

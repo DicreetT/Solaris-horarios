@@ -22,7 +22,7 @@ function subtreeVersion(report: RecordValue, path: string[]) {
   ), version(report, path));
 }
 
-function stampReport(previous: RecordValue | undefined, next: RecordValue) {
+function stampReport<T extends RecordValue>(previous: RecordValue | undefined, next: T) {
   const previousVersion = Object.values(previous?._fieldVersions || {}).reduce<number>((latest, value) => Math.max(latest, time(value)), time(previous?.updatedAt));
   const stamp = new Date(Math.max(time(next.updatedAt) || Date.now(), previousVersion + 1)).toISOString();
   const versions = { ...(next._fieldVersions || {}), ...(previous?._fieldVersions || {}) };
@@ -94,6 +94,9 @@ function mergeReport(remote: RecordValue, local: RecordValue): RecordValue {
   return { ...result, updatedAt: newest.updatedAt, updatedBy: newest.updatedBy, savedAt: saved.savedAt, savedBy: saved.savedBy,
     _fieldVersionBase: new Date(baseline).toISOString(), _fieldVersions: versions };
 }
+
+// The dossier also uses keyed rows and field versions, without grouping by day.
+export { stampReport as stampInventoryFields, mergeReport as mergeInventoryFields };
 
 export function mergeInventoryDailyStates(remoteValue: any, localValue: any): any {
   const remote = remoteValue || {};

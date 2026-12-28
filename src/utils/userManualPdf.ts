@@ -162,6 +162,7 @@ const roleAreaItemDescriptions: Record<string, Record<string, string>> = {
   },
   anabella: {
     'Stock': 'Vista operativa de stock de Canet para revisar disponibilidad y contexto de almacen.',
+    'Trazabilidad': 'Elige el producto y pulsa Dar de alta lote. Completa los datos y pulsa Crear lote. Comprueba el guardado en el dossier y en los lotes de Canet.',
     'Incidencias producto/lote': 'Antigua funcionalidad de albaranes presentada como incidencias: producto, lote, dano, cantidad, observacion y documentacion.',
     'Compras': 'Solicitud de compras necesarias para bodega o almacen. Lo que Anabela solicita llega a Heidy para validar, comprar y marcar estado.',
     'Informes': 'Informes de inventario, stock por lote, incidencias y cierre mensual que se pueden generar para Direccion.',
