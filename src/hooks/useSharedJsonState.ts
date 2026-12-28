@@ -24,6 +24,7 @@ type Options = {
   mergeStrategy?: (remote: any, local: any) => any;
   mergeIncomingWithLocal?: boolean;
   enableHistory?: boolean;
+  historyByReportDate?: boolean;
   maxHistoryEntries?: number;
   isUsefulPayload?: (payload: any) => boolean;
 };
@@ -508,6 +509,7 @@ export function useSharedJsonState<T>(
     mergeStrategy,
     mergeIncomingWithLocal = true,
     enableHistory = false,
+    historyByReportDate = false,
     maxHistoryEntries = DEFAULT_SHARED_JSON_HISTORY_LIMIT,
     isUsefulPayload,
   } = options;
@@ -588,11 +590,10 @@ export function useSharedJsonState<T>(
       }
 
       const persistRecoveryCopies = async () => {
-        const persistHistory = async (payload: T | undefined, source: SharedJsonHistorySnapshot['source']) => {
+        const persistHistory = async (payload: T | undefined, source: SharedJsonHistorySnapshot['source'], historyKey = sharedJsonHistoryKeyFor(key)) => {
           if (!enableHistory || payload === undefined || isEffectivelyEmpty(payload)) return;
           const isUseful = isUsefulPayloadRef.current;
           if (isUseful && !isUseful(payload)) return;
-          const historyKey = sharedJsonHistoryKeyFor(key);
           try {
             const snapshot: SharedJsonHistorySnapshot = {
               id: `${Date.now()}-${source}-${Math.random().toString(36).slice(2)}`,
@@ -648,7 +649,25 @@ export function useSharedJsonState<T>(
           }
         };
 
-        if (previousRemotePayload !== undefined) {
+        // A daily edit used to read and rewrite up to 40 copies of every day,
+        // twice. Keep both versions of only the days affected by this save.
+        if (enableHistory && historyByReportDate) {
+          type Day = { dateKey: string; id: string; updatedAt?: string; _fieldVersions?: Record<string, string> };
+          const byDate = (state: T | undefined) => new Map<string, Day>(
+            ((state as { reports?: Day[] })?.reports || []).map(day => [day.dateKey, day]),
+          );
+          const before = byDate(previousRemotePayload);
+          const after = byDate(payloadToStore);
+          for (const date of new Set([...before.keys(), ...after.keys()])) {
+            const oldDay = before.get(date);
+            const newDay = after.get(date);
+            if (oldDay && newDay && oldDay.id === newDay.id && oldDay.updatedAt === newDay.updatedAt
+              && stableStringify(oldDay._fieldVersions || {}) === stableStringify(newDay._fieldVersions || {})) continue;
+            const historyKey = sharedJsonHistoryKeyFor(`${key}:${date}`);
+            if (oldDay) await persistHistory({ reports: [oldDay] } as T, 'before_remote', historyKey);
+            if (newDay) await persistHistory({ reports: [newDay] } as T, 'after_save', historyKey);
+          }
+        } else if (previousRemotePayload !== undefined) {
           await persistHistory(previousRemotePayload, 'before_remote');
         }
 
@@ -673,7 +692,7 @@ export function useSharedJsonState<T>(
           }
         }
 
-        await persistHistory(payloadToStore, 'after_save');
+        if (!historyByReportDate) await persistHistory(payloadToStore, 'after_save');
 
         if (
           protectFromEmptyOverwrite &&
@@ -720,6 +739,7 @@ export function useSharedJsonState<T>(
     },
     [
       enableHistory,
+      historyByReportDate,
       optimisticConcurrency,
       key,
       maxHistoryEntries,

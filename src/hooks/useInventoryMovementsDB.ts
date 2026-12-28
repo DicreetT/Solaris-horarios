@@ -122,7 +122,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
     const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
     const movementsRef = useRef<InventoryMovementRow[]>([]);
     const syncQueueRef = useRef<Promise<void>>(Promise.resolve());
-    const loadInFlightRef = useRef<Promise<void> | null>(null);
+    const loadInFlightRef = useRef<Promise<InventoryMovementRow[] | undefined> | null>(null);
     const lastLoadStartedAtRef = useRef(0);
     const lastMutationAtRef = useRef<number>(0);
     const lastTrustedServerSnapshotRef = useRef<InventoryMovementRow[] | null>(null);
@@ -466,6 +466,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
                     persistMovementsCache(merged);
                     setLastError(null);
                     setLastSyncedAt(new Date().toISOString());
+                    return merged;
                 }
             } catch (error) {
                 // Never crash UI on background sync read failures.
@@ -478,7 +479,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
         })();
         loadInFlightRef.current = run;
         try {
-            await run;
+            return await run;
         } finally {
             loadInFlightRef.current = null;
         }
@@ -889,6 +890,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
             reload: (): void => {
                 void loadMovements(false);
             },
+            readLatest: () => loadMovements(false),
             isOnline,
             isSyncing,
             lastError,

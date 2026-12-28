@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { supabase } from '../lib/supabase';
 import { mergeInventoryDailyStates, stampInventoryDailyChanges } from '../utils/inventoryDailyMerge';
 import { USERS } from '../constants';
 import { useSharedJsonState } from './useSharedJsonState';
@@ -74,6 +75,7 @@ export type InventoryDailySnapshotStockRow = {
 };
 
 export type InventoryDailyReport = {
+  _fieldVersions?: Record<string, string>;
   id: string;
   dateKey: string;
   eventId?: number;
@@ -417,42 +419,27 @@ const stockRowKey = (row: Partial<InventoryDailyManualStockRow>) => [
 ].join('|');
 
 const mergeStockRowsFromSnapshot = (
-  dateKey: string,
-  snapshot: InventoryStockControlSnapshot | null | undefined,
-  movements: InventoryMovementRow[] | null | undefined,
-  currentRows: InventoryDailyManualStockRow[] | undefined,
+  sourceRows: InventoryDailyManualStockRow[],
+  report: InventoryDailyReport,
+  snapshotTime: number,
 ): InventoryDailyManualStockRow[] => {
-  const currentByKey = new Map<string, InventoryDailyManualStockRow>();
-  normalizeStockRows(currentRows).forEach((row) => {
-    const key = stockRowKey(row);
-    if (key !== '||') currentByKey.set(key, row);
+  const rows = normalizeStockRows(report.manualTables?.stock);
+  const knownIds = new Set(rows.map(row => row.id));
+  const knownKeys = new Set(rows.map(stockRowKey));
+  const byKey = new Map(sourceRows.map(row => [stockRowKey(row), row]));
+  // Update in place by business key. Two manually counted rows for the same
+  // lot must keep their own IDs, counts and observations.
+  const merged = rows.map(row => {
+    const source = byKey.get(stockRowKey(row));
+    const changedAt = report._fieldVersions?.[JSON.stringify(['manualTables', 'stock', row.id, 'lunaris'])];
+    if (!source || (changedAt && Date.parse(changedAt) >= snapshotTime)) return row;
+    return { ...row, lunaris: source.lunaris };
   });
-
-  const snapshotRows = buildStockRowsFromSnapshot(snapshot);
-  const sourceRows: InventoryDailyManualStockRow[] = snapshotRows.length > 0
-    ? snapshotRows
-    : buildStockRowsFromMovements(dateKey, movements);
-  const mergedKeys = new Set<string>();
-  const merged: InventoryDailyManualStockRow[] = sourceRows.map((row) => {
-    const key = stockRowKey(row);
-    const previous = currentByKey.get(key);
-    mergedKeys.add(key);
-    return {
-      ...row,
-      id: previous?.id || row.id,
-      physical: previous?.physical || '',
-      physicalOk: !!previous?.physicalOk,
-      zoho: previous?.zoho || '',
-      zohoOk: !!previous?.zohoOk,
-      observation: previous?.observation || '',
-    };
-  });
-
-  normalizeStockRows(currentRows).forEach((row) => {
-    const key = stockRowKey(row);
-    if (!mergedKeys.has(key) && key !== '||') merged.push(row);
-  });
-
+  for (const [key, row] of byKey) {
+    if (knownKeys.has(key) || knownIds.has(row.id)) continue;
+    const removedAt = report._fieldVersions?.[JSON.stringify(['manualTables', 'stock', row.id])];
+    if (!removedAt || Date.parse(removedAt) < snapshotTime) merged.push(row);
+  }
   return merged;
 };
 
@@ -647,6 +634,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
       mergeStrategy: mergeInventoryDailyStates,
       mergeIncomingWithLocal: true,
       enableHistory: true,
+      historyByReportDate: true,
       isUsefulPayload: (payload) => normalizeInventoryDailyState(payload).reports.length > 0,
     },
   );
@@ -658,13 +646,13 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     null,
     { userId: currentUserId, initializeIfMissing: false, pollIntervalMs: 5000 },
   );
-  const [dispatchArchive] = useSharedJsonState<BillingArchiveEntry[]>(
+  const [dispatchArchive, , archiveLoading] = useSharedJsonState<BillingArchiveEntry[]>(
     FACTURACION_ARCHIVE_KEY,
     [],
     { userId: currentUserId, initializeIfMissing: false, pollIntervalMs: 8000, protectFromEmptyOverwrite: true },
   );
-  const [canetMovements] = useInventoryMovementsDB('canet');
-  const [huarteMovements] = useInventoryMovementsDB('huarte');
+  const [canetMovements, , , canetSync] = useInventoryMovementsDB('canet');
+  const [huarteMovements, , , huarteSync] = useInventoryMovementsDB('huarte');
   const inventoryMovements = useMemo(
     () => [...(canetMovements || []), ...(huarteMovements || [])],
     [canetMovements, huarteMovements],
@@ -685,12 +673,34 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     });
   };
 
-  const createEventForDate = (dateKey = toDateKey(new Date())) => {
+  const createEventForDate = async (dateKey = toDateKey(new Date())) => {
+    const reportId = normalized.reports.find((report) => report.dateKey === dateKey)?.id;
+    if (!reportId) throw new Error('El control ya no está disponible.');
+    const readSource = async (key: string) => {
+      const { data, error } = await supabase.from('shared_json_state').select('payload')
+        .eq('key', key).abortSignal(AbortSignal.timeout(15000)).maybeSingle();
+      if (error || data?.payload == null) throw new Error('No se pudo actualizar el inventario.');
+      return data.payload;
+    };
+    const [snapshot, archive, canet, huarte] = await Promise.all([
+      readSource(INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY), readSource(FACTURACION_ARCHIVE_KEY),
+      canetSync.readLatest(), huarteSync.readLatest(),
+    ]);
+    if (!canet || !huarte || !Array.isArray(archive)) throw new Error('Faltan datos del inventario.');
+    const movements = [...canet, ...huarte];
+    const stockDate = new Date(snapshot.updatedAt);
+    const sourceRows = buildStockRowsFromSnapshot(snapshot);
+    const sameDayStock = Number.isFinite(stockDate.getTime()) && toDateKey(stockDate) === dateKey
+      && sourceRows.length > 0;
     upsertReport(dateKey, (current) => {
-      const base = current || buildReport(dateKey, inventorySnapshot, dispatchArchive, inventoryMovements, currentUserId);
-      const archiveTables = buildTablesFromArchive(dateKey, dispatchArchive);
-      const assemblies = buildAssembliesFromMovements(dateKey, inventoryMovements);
-      const stock = mergeStockRowsFromSnapshot(dateKey, inventorySnapshot, inventoryMovements, base.manualTables?.stock);
+      if (current?.id !== reportId) throw new Error('El control ha cambiado mientras se actualizaba.');
+      const base = current;
+      const archiveTables = buildTablesFromArchive(dateKey, archive);
+      const assemblies = buildAssembliesFromMovements(dateKey, movements);
+      // Another day's stock must not replace this day's counts or re-add old lots.
+      const stock = sameDayStock
+        ? mergeStockRowsFromSnapshot(sourceRows, base, stockDate.getTime())
+        : base.manualTables?.stock || [];
       return {
         ...base,
         manualTables: {
@@ -714,6 +724,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
         updatedBy: currentUserId || '',
       };
     });
+    return { sameDayStock };
   };
 
   const createFreshEventForDate = (dateKey = toDateKey(new Date())) => {
@@ -827,6 +838,8 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     restoreReport,
     reports: normalized.reports,
     inventorySnapshot,
+    dispatchArchive,
+    archiveLoading,
     createEventForDate,
     createFreshEventForDate,
     deleteEventForDate,

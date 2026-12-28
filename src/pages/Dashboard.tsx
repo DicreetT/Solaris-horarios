@@ -706,6 +706,7 @@ function Dashboard() {
             mergeStrategy: mergeInventoryDailyStates,
             optimisticConcurrency: true,
             enableHistory: true,
+            historyByReportDate: true,
         },
     );
     const setDailyInventoryControlState: typeof setRawDailyInventoryControlState = (updater) => setRawDailyInventoryControlState((previous) => stampInventoryDailyChanges(

@@ -14,10 +14,7 @@ import {
   InventoryStockControlSnapshot,
   useInventoryDailyEvents,
 } from '../hooks/useInventoryDailyEvents';
-import { useSharedJsonState } from '../hooks/useSharedJsonState';
 import { toDateKey } from '../utils/dateUtils';
-
-const FACTURACION_ARCHIVE_KEY = 'facturacion_archive_v1';
 
 type ArchiveOrderLine = {
   quantity: number;
@@ -613,9 +610,13 @@ export default function InventoryDailyEventsPage() {
   const { currentUser } = useAuth();
   const todayKey = toDateKey(new Date());
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
+  const [updating, setUpdating] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<{ date: string; error: boolean; message: string } | null>(null);
   const {
     reports,
     inventorySnapshot,
+    dispatchArchive,
+    archiveLoading,
     createEventForDate,
     createFreshEventForDate,
     deleteEventForDate,
@@ -626,34 +627,43 @@ export default function InventoryDailyEventsPage() {
     persistence,
     restoreReport,
   } = useInventoryDailyEvents(currentUser?.id);
-  const [facturacionArchive, , archiveLoading] = useSharedJsonState<BillingArchiveEntry[]>(
-    FACTURACION_ARCHIVE_KEY,
-    [],
-    {
-      userId: currentUser?.id,
-      initializeIfMissing: true,
-      pollIntervalMs: 8000,
-      protectFromEmptyOverwrite: true,
-    },
-  );
   const currentReport = useMemo(
     () => reports.find((report) => report.dateKey === selectedDateKey) || null,
     [reports, selectedDateKey],
   );
   const selectedArchiveDay = useMemo(
-    () => (Array.isArray(facturacionArchive) ? facturacionArchive : []).find((day) => day.dateKey === selectedDateKey),
-    [facturacionArchive, selectedDateKey],
+    () => (Array.isArray(dispatchArchive) ? dispatchArchive : []).find((day) => day.dateKey === selectedDateKey) as BillingArchiveEntry | undefined,
+    [dispatchArchive, selectedDateKey],
   );
   const lunarisStockLookup = useMemo(
     () => buildLunarisStockLookup(inventorySnapshot),
     [inventorySnapshot],
   );
   const currentStatus = getInventoryDailyStatus(currentReport);
+  React.useEffect(() => {
+    if (!updateNotice) return;
+    const timer = window.setTimeout(() => setUpdateNotice(null), 12000);
+    return () => window.clearTimeout(timer);
+  }, [updateNotice, selectedDateKey]);
   const currentUserName = currentUser?.name || '';
   const stockRows = getStockRows(currentReport);
   const stockDiffs = countStockDifferences(stockRows);
-  const handleCreate = () => {
-    createEventForDate(selectedDateKey);
+  const unavailable = loading || !!persistence.syncError;
+  const handleCreate = async () => {
+    if (updating || unavailable) return;
+    setUpdating(true);
+    setUpdateNotice(null);
+    try {
+      const { sameDayStock } = await createEventForDate(selectedDateKey);
+      await persistence.flush();
+      setUpdateNotice({ date: selectedDateKey, error: false, message: sameDayStock
+        ? 'Control actualizado y guardado.'
+        : 'Movimientos actualizados y guardados. Se conservó el stock del control porque no hay datos de stock nuevos para esta fecha.' });
+    } catch {
+      setUpdateNotice({ date: selectedDateKey, error: true, message: 'No se pudo confirmar la actualización. Conserva esta pestaña abierta y vuelve a intentarlo cuando haya conexión.' });
+    } finally {
+      setUpdating(false);
+    }
   };
 
   const handleCreateFresh = () => {
@@ -692,15 +702,16 @@ export default function InventoryDailyEventsPage() {
                 <button
                   type="button"
                   onClick={handleCreate}
-                  className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-black text-white shadow-sm hover:bg-teal-800"
+                  disabled={updating || unavailable}
+                  className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-black text-white shadow-sm hover:bg-teal-800 disabled:opacity-50"
                 >
                   <CalendarClock size={16} />
-                  Actualizar control
+                  {updating ? 'Actualizando…' : 'Actualizar control'}
                 </button>
                 <button
                   type="button"
                   onClick={handleCreateFresh}
-                  disabled={loading || !!persistence.syncError}
+                  disabled={updating || unavailable}
                   className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-white px-4 py-2 text-sm font-black text-teal-700 shadow-sm hover:bg-teal-50"
                 >
                   <Plus size={16} />
@@ -709,6 +720,7 @@ export default function InventoryDailyEventsPage() {
                 <button
                   type="button"
                   onClick={handleDelete}
+                  disabled={updating || unavailable}
                   className="inline-flex items-center gap-2 rounded-xl border border-rose-100 bg-white px-4 py-2 text-sm font-black text-rose-600 shadow-sm hover:bg-rose-50"
                 >
                   <Trash2 size={16} />
@@ -719,7 +731,7 @@ export default function InventoryDailyEventsPage() {
               <button
                 type="button"
                 onClick={handleCreateFresh}
-                  disabled={loading || !!persistence.syncError}
+                disabled={updating || unavailable}
                 className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-black text-white shadow-sm hover:bg-teal-800"
               >
                 <CalendarClock size={16} />
@@ -732,6 +744,11 @@ export default function InventoryDailyEventsPage() {
 
       <div className="sticky top-16 z-20 bg-white shadow-sm">
         <SharedSaveStatus persistence={persistence} />
+        {updateNotice?.date === selectedDateKey && !persistence.syncError && persistence.status !== 'saving' && persistence.status !== 'error' && (
+          <p role={updateNotice.error ? 'alert' : 'status'} className={classNames('px-3 py-2 text-sm font-bold', updateNotice.error ? 'text-amber-900' : 'text-teal-800')}>
+            {updateNotice.message}
+          </p>
+        )}
       </div>
       <InventoryDailyRecovery key={selectedDateKey} dateKey={selectedDateKey} onRestore={restoreReport} />
 
@@ -745,7 +762,7 @@ export default function InventoryDailyEventsPage() {
             </div>
           </div>
           <span className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-black text-slate-600">
-            {reports.length} guardado(s)
+            {unavailable ? 'Sin confirmar' : `${reports.length} control(es)`}
           </span>
         </summary>
         <div className="grid gap-2 border-t border-slate-100 p-5 pt-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -769,7 +786,7 @@ export default function InventoryDailyEventsPage() {
               </button>
             );
           })}
-          {!loading && reports.length === 0 && (
+          {!unavailable && reports.length === 0 && (
             <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-3 text-sm font-semibold text-slate-500">
               Todavía no hay eventos guardados.
             </p>
@@ -787,7 +804,7 @@ export default function InventoryDailyEventsPage() {
             </p>
           </div>
           <span className={classNames('rounded-full border px-3 py-1 text-xs font-black', statusClass(currentStatus.tone))}>
-            {currentStatus.label}
+            {unavailable ? 'Pendiente de sincronizar' : currentStatus.label}
           </span>
         </div>
 

@@ -10,24 +10,28 @@ export function InventoryDailyRecovery({ dateKey, onRestore }: { dateKey: string
   const [copies, setCopies] = useState<Copy[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const load = async () => {
+  const [legacyLoaded, setLegacyLoaded] = useState(false);
+  const load = async (legacy = false) => {
     setLoading(true);
     setError('');
     try {
+      const key = legacy ? DAILY_INVENTORY_CONTROL_KEY : `${DAILY_INVENTORY_CONTROL_KEY}:${dateKey}`;
       const { data, error: readError } = await supabase.from('shared_json_state').select('payload')
-        .eq('key', sharedJsonHistoryKeyFor(DAILY_INVENTORY_CONTROL_KEY)).maybeSingle();
+        .eq('key', sharedJsonHistoryKeyFor(key)).abortSignal(AbortSignal.timeout(20000)).maybeSingle();
       if (readError) throw readError;
-      const seen = new Set<string>();
-      const matches: Copy[] = [];
+      const matches: Copy[] = legacy ? [...(copies || [])] : [];
+      const signatureOf = (report: InventoryDailyReport) => JSON.stringify([report.manualTables, report.notes, report.reviews]);
+      const seen = new Set(matches.map(copy => signatureOf(copy.report)));
       for (const snapshot of data?.payload?.snapshots || []) {
         const report = normalizeInventoryDailyState(snapshot.payload).reports.find((item) => item.dateKey === dateKey);
         if (!report) continue;
-        const signature = JSON.stringify([report.manualTables, report.notes, report.reviews]);
+        const signature = signatureOf(report);
         if (seen.has(signature)) continue;
         seen.add(signature);
         matches.push({ id: snapshot.id, savedAt: snapshot.savedAt, report });
       }
       setCopies(matches);
+      setLegacyLoaded(legacy);
     } catch {
       setError('No se pudieron consultar las copias. Inténtalo de nuevo cuando haya conexión.');
     } finally {
@@ -35,11 +39,12 @@ export function InventoryDailyRecovery({ dateKey, onRestore }: { dateKey: string
     }
   };
   return <section className="rounded-xl border border-slate-200 bg-white p-4">
-    <button type="button" onClick={load} disabled={loading} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-slate-800 disabled:opacity-60">
+    <button type="button" onClick={() => load()} disabled={loading} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-slate-800 disabled:opacity-60">
       {loading ? 'Buscando copias…' : `Consultar copias guardadas de ${dateKey}`}
     </button>
     {error && <p role="alert" className="mt-2 text-sm text-rose-700">{error}</p>}
-    {copies?.length === 0 && <p className="mt-2 text-sm text-slate-600">No hay versiones anteriores disponibles para esta fecha.</p>}
+    {copies && !legacyLoaded && !loading && <button type="button" onClick={() => load(true)} className="ml-3 text-sm font-bold text-teal-800 underline">Consultar también el archivo anterior</button>}
+    {!loading && !error && copies?.length === 0 && <p className="mt-2 text-sm text-slate-600">{legacyLoaded ? 'No hay versiones anteriores disponibles para esta fecha.' : 'No hay copias recientes. Puedes consultar el archivo anterior.'}</p>}
     <div className="mt-3 space-y-2">{copies?.map((copy) => <div key={copy.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-800">
       <p className="font-bold">{new Date(copy.savedAt).toLocaleString('es-ES')}</p>
       <p>{Object.values(copy.report.manualTables || {}).reduce((total, rows) => total + (rows?.length || 0), 0)} filas · {copy.report.notes ? `Notas: ${copy.report.notes.slice(0, 160)}` : 'Sin notas'}</p>
