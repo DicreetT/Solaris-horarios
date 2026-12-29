@@ -100,7 +100,7 @@ const isMimedicoBillingMovementStoredAsWarehouse = (row: InventoryMovementRow) =
     return type.includes('venta') && hasMimedicoTrace && looksLikeBillingDispatch;
 };
 
-export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
+export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte', { repairWarehouses = true } = {}) {
     const cacheKey = `inventory_movements_cache_${inventoryId}_v1`;
     const readCachedMovements = (): InventoryMovementRow[] => {
         if (typeof window === 'undefined') return [];
@@ -723,7 +723,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
     }, [getMissingColumn, inventoryId, isTimeoutLikeError, loadMovements, markPendingUpsert, persistMovementsCache, recoverUpdatedAfterTimeout, unwrapMaybeData, withTimeout]);
 
     useEffect(() => {
-        if (inventoryId !== 'canet') return;
+        if (!repairWarehouses || inventoryId !== 'canet') return;
         if (isLoading) return;
         if (mimedicoWarehouseRepairRunningRef.current) return;
 
@@ -756,7 +756,7 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte') {
         return () => {
             cancelled = true;
         };
-    }, [inventoryId, isLoading, updateMovement]);
+    }, [inventoryId, isLoading, updateMovement, repairWarehouses]);
 
     const deleteMovement = useCallback(async (id: number) => {
         const commitLocalDelete = () => {

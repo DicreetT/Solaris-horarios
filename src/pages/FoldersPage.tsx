@@ -704,6 +704,7 @@ function FoldersPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {foldersForUser.map((folder) => {
                     const isInternalAlbaranes = folder.id === 'conteo';
+                    const openTraceability = isInternalAlbaranes && (currentUser?.isAdmin || currentUser?.name === 'Anabella');
                     return (
                         <div
                             key={folder.id}
@@ -725,10 +726,10 @@ function FoldersPage() {
                                 {isInternalAlbaranes ? (
                                     <button
                                         type="button"
-                                        onClick={() => navigate('/albaranes')}
+                                        onClick={() => navigate(openTraceability ? '/dossier-trazabilidad' : '/albaranes')}
                                         className="mt-auto flex items-center gap-2 text-sm font-bold text-primary bg-primary/10 px-4 py-2.5 rounded-xl group-hover:bg-primary group-hover:text-white transition-all"
                                     >
-                                        Abrir módulo <FileText size={16} />
+                                        {openTraceability ? 'Abrir Trazabilidad' : 'Abrir módulo'} <FileText size={16} />
                                     </button>
                                 ) : (
                                     <a

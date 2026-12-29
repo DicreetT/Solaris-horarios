@@ -121,6 +121,7 @@ const report=()=>database.get(key).payload.reports[0];
  // Regression for the reported missing lot and customer names: two users edit different cells while a row is added.
  const sales = page => page.locator('div.rounded-xl').filter({has:page.getByRole('heading',{name:'Ventas / envíos',exact:true})}).last();
  await expect(sales(h).getByPlaceholder('Cliente/destino')).toHaveValue('Cliente de prueba');
+ for (const p of [a,h]) await sales(p).getByText(/Filas manuales del control/).click();
  await Promise.all([
   sales(a).getByPlaceholder('Cliente/destino').fill('Cliente venta A22'),
   sales(h).getByPlaceholder('Cantidad').fill('7'),
@@ -198,5 +199,53 @@ const report=()=>database.get(key).payload.reports[0];
  assert.equal(report().manualTables.shipments.filter(row=>row.cliente==='Cliente nuevo').length,1);
  assert.deepEqual(issues,[]);
  console.log('PASS: history by day, failed refresh, fresh dispatches and same-day stock only');
+ const receipts='inventory_delivery_receipts_v1';
+ const archive='facturacion_archive_v1';
+ const order={id:'late',status:'DESPACHADO',invoiceNumber:'F-100',customerName:'Cliente nuevo',lines:[{productCode:'AV',quantity:1},{productCode:'SV',lote:'A37',quantity:2}]};
+ database.get(archive).payload[0].orders.push(order,{...order,id:'cancel',status:'CANCELADO',invoiceNumber:'F-101'});
+ database.get(archive).payload.push({dateKey:'2021-08-03',orders:[{...order,id:'old',invoiceNumber:'F-102',movementType:'traspaso',transferDestination:'HUARTE'}]});
+ database.set('facturacion_orders_v1',{payload:[{...order,lastChangedAt:new Date().toISOString()},{...order,id:'queue',invoiceNumber:'F-103',lastChangedAt:new Date().toISOString()}]});
+ const panel=p=>p.locator('details').filter({has:p.getByRole('heading',{name:'Entregas pendientes'})});
+ const mark=(scope,invoice)=>scope.getByRole('button',{name:'Marcar como recibido · '+invoice,exact:true});
+
+ for(const p of [a,h]){
+  await p.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await panel(p).locator('summary').click();
+  await expect(mark(panel(p),'F-100')).toHaveCount(1);
+  await expect(mark(sales(p),'F-100')).toHaveCount(1);
+  await expect(mark(panel(p),'F-101')).toHaveCount(0);
+  await expect(panel(p).getByText(/Cliente venta A22/)).toHaveCount(0);
+  await expect(mark(panel(p),'F-103')).toHaveCount(1);
+  await expect(panel(p).getByRole('listitem').first()).toContainText('HUARTE');
+ }
+ // The order was dispatched after this control was saved. Both sessions see an unsaved line.
+ const firstLine=p=>sales(p).getByText('Despacho · F-100',{exact:true}).locator('..');
+ await Promise.all([
+  firstLine(a).getByPlaceholder('Cantidad').first().fill('17'),
+  firstLine(h).getByPlaceholder('Cliente/destino').first().fill('Cliente corregido'),
+ ]);
+ await expect.poll(()=>report().manualTables.shipments.find(r=>r.id==='late_0_AV')).toMatchObject({cantidad:'17',cliente:'Cliente corregido'});
+ await expect(firstLine(a).getByPlaceholder('Cliente/destino').first()).toHaveValue('Cliente corregido',{timeout:8500});
+ await expect(firstLine(h).getByPlaceholder('Cantidad').first()).toHaveValue('17',{timeout:8500});
+ const before=JSON.stringify(report());
+ await Promise.all([mark(sales(a),'F-100').click(),mark(panel(h),'F-102').click()]);
+ await expect.poll(()=>Object.keys(database.get(receipts)?.payload||{}).length).toBe(2);
+ await expect(mark(panel(h),'F-100')).toHaveCount(0,{timeout:15000});
+ await expect(mark(panel(a),'F-102')).toHaveCount(0,{timeout:15000});
+ assert.equal(JSON.stringify(report()),before);
+ await expect(mark(sales(a),'F-100')).toHaveCount(0);
+ await sales(a).getByRole('button',{name:'Deshacer'}).click();
+ await expect.poll(()=>database.get(receipts).payload['order:late'].received).toBe(false);
+ await a.reload();
+ await panel(a).locator('summary').click();
+ await expect(mark(panel(a),'F-100')).toBeVisible();
+ await expect(firstLine(a).getByPlaceholder('Cantidad').first()).toHaveValue('17');
+ await a.locator('input[type=date]').first().fill('2021-08-03');
+ await expect(sales(a).getByText('Sin envíos pendientes para esta fecha.')).toBeVisible();
+ await a.setViewportSize({width:390,height:844});
+ await expect.poll(()=>panel(a).evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+ await expect.poll(()=>sales(a).evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+ assert.deepEqual(issues,[]);
+ console.log('PASS: late and multi-line orders, pending transfers without a report, concurrent confirmations, reload, undo and mobile');
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

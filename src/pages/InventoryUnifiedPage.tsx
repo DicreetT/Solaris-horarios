@@ -1,3 +1,4 @@
+import { useHiddenCanetLots } from '../hooks/useHiddenCanetLots';
 import { BarChart3, Boxes, Building2, ClipboardList, PackageSearch } from 'lucide-react';
 import { useMemo } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -47,9 +48,11 @@ function buildStockSummary(movements: InventoryMovementLike[], scope: InventoryS
 }
 
 function InventoryHome({ goToScope }: { goToScope: (scope: InventoryScope) => void }) {
-  const [canetMovements, , canetLoading, canetDB] = useInventoryMovementsDB('canet');
+  const [allCanetMovements, , canetLoading, canetDB] = useInventoryMovementsDB('canet');
   const [huarteMovements, , huarteLoading, huarteDB] = useInventoryMovementsDB('huarte');
 
+  const isHidden = useHiddenCanetLots();
+  const canetMovements = useMemo(() => allCanetMovements.filter(m => !isHidden(m)), [isHidden, allCanetMovements]);
   const canetSummary = useMemo(() => buildStockSummary(canetMovements as InventoryMovementLike[], 'canet'), [canetMovements]);
   const huarteSummary = useMemo(() => buildStockSummary(huarteMovements as InventoryMovementLike[], 'huarte'), [huarteMovements]);
   const generalSummary = useMemo(

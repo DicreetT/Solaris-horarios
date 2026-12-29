@@ -1,3 +1,13 @@
+import { useDeliveryReceipts } from '../hooks/useDeliveryReceipts';
+import { movementDeliveryLookup } from '../utils/inventoryDeliveries';
+import {
+  normalizeCanetMovements, canetStockRows, canetStockAfterClose, monthlyCloseRowsAsBaseMovements, stockControlByLot,
+  isInvalidLegacyLot, dateFromAny, monthEndDateFromKey, normalizeLotToken, normalizeLotCompareToken,
+  STORAGE_HUARTE_VISUAL_STOCK_BY_LOT, type HuarteStockCache, type Movement,
+} from '../utils/canetStock';
+import { Link } from 'react-router-dom';
+import { useAlbaranes } from '../hooks/useAlbaranes';
+import { productKey as productKeyForLot, boxFactor, canetLots, damageTotals, finishedBoxes, linkedDocuments, lotBalance, vialCount } from '../utils/traceability';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import seed from '../data/inventory_seed.json';
@@ -63,28 +73,6 @@ type InventoryAuditFinding = {
   detail: string;
 };
 
-type Movement = {
-  id: number;
-  fecha: string;
-  tipo_movimiento: string;
-  producto: string;
-  lote: string;
-  cantidad: number;
-  bodega: string;
-  cliente?: string;
-  destino?: string;
-  notas?: string;
-  afecta_stock?: string;
-  signo?: number;
-  cantidad_signed?: number;
-  created_at?: string;
-  updated_at?: string;
-  updated_by?: string;
-  source?: string;
-  origin_canet_id?: number;
-  origin_huarte_id?: number;
-};
-
 type MovementDraftLine = {
   id: string;
   producto: string;
@@ -147,11 +135,6 @@ const normalizeSearch = (v: any) =>
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
-const normalizeLotToken = (v: any) => clean(v).toUpperCase().replace(/[^A-Z0-9]/g, '');
-// Compatibilidad histórica: algunos registros viejos llegaron con "O" en vez de "0" (ej: O30).
-const normalizeLotCompareToken = (v: any) => normalizeLotToken(v).replace(/O/g, '0');
-const isInvalidLegacyLot = (producto: any, lote: any) =>
-  clean(producto).toUpperCase() === 'KL' && normalizeLotToken(lote) === 'O30';
 const isShortLegacyLotAlias = (lote: any) => {
   const token = normalizeLotCompareToken(lote);
   return token.length > 0 && token.length <= 4;
@@ -430,8 +413,6 @@ const TRANSFER_NODE_OPTIONS = Array.from(new Set([...CANET_STOCK_WAREHOUSES, ...
 const NON_TRANSFER_WAREHOUSE_OPTIONS = new Set(['ENSAMBLAJE ESPAÑA', 'MI MEDICO']);
 const TRANSFER_PAIR_PREFIX = 'TRANSFER_PAIR:';
 const TESTING_KITS_WAREHOUSE = 'TESTING KITS';
-const SELLABLE_STOCK_WAREHOUSES = ['CANET', 'HUARTE', 'MAS BORRAS'];
-const SELLABLE_STOCK_WAREHOUSE_SET = new Set(SELLABLE_STOCK_WAREHOUSES);
 const CANET_OWN_WAREHOUSE_ORDER = CANET_STOCK_WAREHOUSES;
 const CANET_MASTER_WAREHOUSE_ORDER = CANET_MASTER_WAREHOUSES;
 const CANET_OWN_WAREHOUSES = new Set(CANET_OWN_WAREHOUSE_ORDER);
@@ -457,31 +438,6 @@ const getCurrentMonthKey = () => {
 const isValidHexColor = (v: string) => /^#([0-9a-fA-F]{6})$/.test(v);
 const contains = (a: string, b: string) => clean(a).toLowerCase().includes(clean(b).toLowerCase());
 
-const dateFromAny = (v: string | number): Date | null => {
-  if (!v) return null;
-  const s = String(v).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    const d = new Date(`${s}T00:00:00`);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  const slash = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (slash) {
-    const dd = Number(slash[1]);
-    const mm = Number(slash[2]);
-    const yy = Number(slash[3]);
-    const d = new Date(yy, mm - 1, dd, 0, 0, 0, 0);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  // Support numeric Excel serial dates
-  if (/^[0-9.]+$/.test(s)) {
-    const n = Number(s);
-    if (!Number.isNaN(n) && n > 40000) { // Safety check for plausible dates
-      const d = new Date((n - 25569) * 86400 * 1000);
-      return Number.isNaN(d.getTime()) ? null : d;
-    }
-  }
-  return null;
-};
 const formatDateForDisplay = (v: string | number) => {
   const d = dateFromAny(v);
   if (!d) return clean(v) || '-';
@@ -863,16 +819,6 @@ const dateInputValue = (date = new Date()) => {
   return `${yyyy}-${mm}-${dd}`;
 };
 const monthStartInputValue = (monthKey: string) => `${monthKey || getCurrentMonthKey()}-01`;
-const monthEndDateFromKey = (key: string) => {
-  if (!key) return null;
-  const [yy, mm] = key.split('-').map(Number);
-  if (!Number.isFinite(yy) || !Number.isFinite(mm) || mm < 1 || mm > 12) return null;
-  return new Date(yy, mm, 0, 23, 59, 59, 999);
-};
-const monthEndInputValue = (key: string) => {
-  const end = monthEndDateFromKey(key);
-  return end ? dateInputValue(end) : monthStartInputValue(key);
-};
 const dateStartFromInput = (value: string) => {
   const d = dateFromAny(value);
   if (!d) return null;
@@ -993,7 +939,7 @@ const INVENTORY_ALERTS_KEY = 'inventory_alerts_summary_v1';
 const INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY = 'inventory_stock_control_snapshot_v1';
 const INVENTORY_CANET_MOVS_KEY = 'inventory_canet_movimientos_v1';
 const INVENTORY_HUARTE_MOVS_KEY = 'invhf_movimientos_v1';
-const STORAGE_HUARTE_VISUAL_STOCK_BY_LOT = 'inventory_huarte_visual_stock_by_lot_v2';
+
 const CANET_MOVEMENT_SYNC_START = '2026-02-23';
 const INVENTORY_PRODUCT_COLORS: Record<string, string> = {
   SV: '#83b06f',
@@ -1071,19 +1017,6 @@ const inferMovementSignByType = (typeRaw: string, qtyRaw: number) => {
   if (/ajuste[\s_-]*positiv/.test(t) || t.includes('ajuste+')) return 1;
   return qtyRaw < 0 ? -1 : 1;
 };
-const inferSignedQuantityLoose = (movement: Pick<Movement, 'cantidad' | 'cantidad_signed' | 'signo' | 'tipo_movimiento'>) => {
-  const hasSigned =
-    movement.cantidad_signed !== undefined &&
-    movement.cantidad_signed !== null &&
-    clean(movement.cantidad_signed) !== '';
-  if (hasSigned) return toNum(movement.cantidad_signed);
-  const rawQty = toNum(movement.cantidad);
-  const absQty = Math.abs(rawQty);
-  const explicitSign = toNum(movement.signo);
-  if (explicitSign !== 0) return absQty * explicitSign;
-  return absQty * inferMovementSignByType(clean(movement.tipo_movimiento), rawQty);
-};
-
 const EMPTY_FORM = {
   fecha: new Date().toISOString().slice(0, 10),
   tipo_movimiento: '',
@@ -1129,6 +1062,13 @@ function InventoryPage() {
   const actorEmail = clean(currentUser?.email).toLowerCase();
   const isRestrictedUser = !!currentUser?.isRestricted || actorEmail === CARLOS_EMAIL;
   const actorIsAdmin = !!currentUser?.isAdmin;
+  const managesTraceability = actorIsAdmin || currentUser?.id === anabela?.id;
+  const traceLink = (lot: GenericRow) => (
+    <Link className="rounded-lg bg-teal-50 px-3 py-2 text-xs font-bold text-teal-800 hover:bg-teal-100"
+      to={'/dossier-trazabilidad?' + new URLSearchParams({ producto: lot.producto, lote: lot.lote })}>
+      Gestionar en Trazabilidad
+    </Link>
+  );
   const [searchParams, setSearchParams] = useSearchParams();
 
   const initialRequestedTab = clean(searchParams.get('tab')).toLowerCase();
@@ -1178,7 +1118,7 @@ function InventoryPage() {
     huarteSeed.productos as GenericRow[],
     { userId: actorId },
   );
-  const [lotes, setLotes] = useSharedJsonState<GenericRow[]>(
+  const [lotes, setLotes, loadingLotes, readLotes] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_lotes_v1',
     seed.lotes as GenericRow[],
     {
@@ -1188,7 +1128,7 @@ function InventoryPage() {
       mergeStrategy: mergeCanetLotesPayload,
     },
   );
-  const [lotAssemblyFinalizations, setLotAssemblyFinalizations] = useSharedJsonState<LotAssemblyFinalizationEntry[]>(
+  const [lotAssemblyFinalizations, setLotAssemblyFinalizations, loadingLotAssemblyFinalizations, readLotAssemblyFinalizations] = useSharedJsonState<LotAssemblyFinalizationEntry[]>(
     INVENTORY_CANET_LOT_FINALIZATIONS_KEY,
     [],
     {
@@ -1213,12 +1153,12 @@ function InventoryPage() {
       return next;
     });
   }, [actorName, setLotAssemblyFinalizations]);
-  const [deletedLotKeys, setDeletedLotKeys] = useSharedJsonState<string[]>(
+  const [deletedLotKeys, setDeletedLotKeys, loadingDeletedLotKeys, readDeletedLotKeys] = useSharedJsonState<string[]>(
     'inventory_canet_deleted_lot_keys_v1',
     [],
     { userId: actorId, mergeBeforePersist: true, protectFromEmptyOverwrite: true },
   );
-  const [archivedLotEntries, setArchivedLotEntries] = useSharedJsonState<ArchivedLotEntry[]>(
+  const [archivedLotEntries, setArchivedLotEntries, loadingArchivedLotEntries, readArchivedLotEntries] = useSharedJsonState<ArchivedLotEntry[]>(
     INVENTORY_LOT_ARCHIVES_KEY,
     [],
     { userId: actorId, mergeBeforePersist: true, protectFromEmptyOverwrite: true },
@@ -1279,7 +1219,7 @@ function InventoryPage() {
     { userId: actorId },
   );
   const [huarteVisualStockByLotCache] = useSharedJsonState<
-    { monthKey: string; updatedAt: string; byLot: Record<string, number>; byLotBodega?: Record<string, number> } | null
+    HuarteStockCache | null
   >(
     STORAGE_HUARTE_VISUAL_STOCK_BY_LOT,
     null,
@@ -1411,6 +1351,19 @@ function InventoryPage() {
       };
     });
   }, [editingId, movementLines]);
+  const [dossier, , loadingDossier, dossierRead] = useSharedJsonState<{ lots: GenericRow[] }>(
+    'traceability_dossier_v1', { lots: [] },
+    { userId: actorId, initializeIfMissing: false, mergeIncomingWithLocal: false, preferRemoteSnapshot: true },
+  );
+  const { products: albaranProducts, loading: loadingDamage, save: damageRead } = useAlbaranes(actorId);
+  const productionByLot = useMemo(() => {
+    const totals = new Map<string, number>();
+    linkedDocuments(albaranProducts).forEach((docs, key) => totals.set(key, damageTotals(docs).production));
+    return totals;
+  }, [albaranProducts]);
+  // Use the dossier for quantities and dates, without feeding projections back into legacy repair jobs.
+  const tracedLots = useMemo(() => new Map((dossier.lots || []).map(lot => [lotKeyOf(productKeyForLot(lot.productName), lot.lotNumber), lot])), [dossier]);
+  const catalog = useMemo(() => Array.from(canetLots(lotes, dossier.lots || [], deletedLotKeys).values()), [lotes, dossier, deletedLotKeys]);
   const deletedLotKeySet = useMemo(
     () => new Set((deletedLotKeys || []).map((key) => clean(key)).filter(Boolean)),
     [deletedLotKeys],
@@ -1459,25 +1412,25 @@ function InventoryPage() {
   const exhaustedLotKeySet = useMemo(
     () =>
       new Set(
-        dedupeCanonicalCanetLots(lotes)
+        dedupeCanonicalCanetLots(catalog)
           .filter((row) => !isLotDeleted(row) && effectiveLotState(row.producto, row.lote, row.estado) === 'AGOTADO')
           .map((row) => lotKeyOf(row.producto, row.lote)),
       ),
-    [lotes],
+    [catalog],
   );
   const hiddenLotKeySet = useMemo(
-    () => new Set([...Array.from(archivedLotKeySet), ...Array.from(exhaustedLotKeySet)]),
-    [archivedLotKeySet, exhaustedLotKeySet],
+    () => new Set([...Array.from(deletedLotKeySet), ...Array.from(archivedLotKeySet), ...Array.from(exhaustedLotKeySet)]),
+    [archivedLotKeySet, exhaustedLotKeySet, deletedLotKeySet],
   );
   const visibleLotes = useMemo(
     () =>
-      dedupeCanonicalCanetLots(lotes).filter(
+      dedupeCanonicalCanetLots(catalog).filter(
         (row) =>
           !isLotDeleted(row) &&
           !deletedLotKeySet.has(lotKeyOf(row.producto, row.lote)) &&
           !hiddenLotKeySet.has(lotKeyOf(row.producto, row.lote)),
       ),
-    [deletedLotKeySet, hiddenLotKeySet, lotes],
+    [deletedLotKeySet, hiddenLotKeySet, catalog],
   );
   const canetKnownActiveLotRows = useMemo(
     () =>
@@ -1492,13 +1445,13 @@ function InventoryPage() {
   );
   const archivedLotes = useMemo(
     () =>
-      dedupeCanonicalCanetLots(lotes).filter(
+      dedupeCanonicalCanetLots(catalog).filter(
         (row) =>
           !isLotDeleted(row) &&
           !deletedLotKeySet.has(lotKeyOf(row.producto, row.lote)) &&
           hiddenLotKeySet.has(lotKeyOf(row.producto, row.lote)),
       ),
-    [deletedLotKeySet, hiddenLotKeySet, lotes],
+    [deletedLotKeySet, hiddenLotKeySet, catalog],
   );
   const [lotViewMode, setLotViewMode] = useState<'active' | 'archived'>('active');
 
@@ -1530,9 +1483,6 @@ function InventoryPage() {
       x.includes('logrono') ||
       x.includes('barcelona')
     );
-  };
-  const isHuarteAlias = (v: string) => {
-    return isHuarteInternalDestination(v);
   };
   const toHuarteMirrorMovement = (m: Movement): Movement => ({
     ...m,
@@ -1747,79 +1697,10 @@ function InventoryPage() {
     return map;
   }, [productos]);
 
-  const normalizedMovements = useMemo(() => {
-    const canonicalLot = (productoRaw: string, loteRaw: string) => {
-      const producto = clean(productoRaw);
-      const lote = clean(loteRaw);
-      if (!producto || !lote) return lote;
-      const lotToken = normalizeLotCompareToken(lote);
-      const allLots = canetKnownActiveLotRows
-        .filter((l) => clean(l.producto) === producto)
-        .map((l) => clean(l.lote))
-        .filter(Boolean);
-      const suffixMatches = allLots.filter((candidate) => {
-        const cand = normalizeLotCompareToken(candidate);
-        return cand.endsWith(lotToken);
-      });
-      if (suffixMatches.length > 0) {
-        const preferred = [...suffixMatches].sort((a, b) => clean(b).length - clean(a).length)[0];
-        if (preferred) return preferred;
-      }
-      const globalLots = canetKnownActiveLotRows.map((l) => clean(l.lote)).filter(Boolean);
-      const globalSuffix = globalLots.filter((candidate) => normalizeLotCompareToken(candidate).endsWith(lotToken));
-      if (globalSuffix.length === 1) return globalSuffix[0];
-      return lote;
-    };
-    const canetBaseMovements = movimientos
-      .map((m) => {
-        const tipo = clean(m.tipo_movimiento);
-        const qty = Math.abs(toNum(m.cantidad));
-        const rowSign = toNum(m.signo);
-        const hasSigned = m.cantidad_signed !== undefined && m.cantidad_signed !== null && clean(m.cantidad_signed) !== '';
-        const signedFromRow = toNum(m.cantidad_signed);
-        const configuredSign = toNum(signByType.get(tipo));
-        const sign =
-          rowSign !== 0
-            ? rowSign
-            : configuredSign !== 0
-              ? configuredSign
-              : hasSigned && signedFromRow !== 0
-                ? signedFromRow < 0 ? -1 : 1
-                : inferMovementSignByType(tipo, qty);
-        const producto = clean(m.producto);
-        const lote = canonicalLot(producto, clean(m.lote));
-        return {
-          ...m,
-          producto,
-          lote,
-          bodega: normalizeWarehouseAlias(m.bodega),
-          cantidad: qty,
-          signo: sign,
-          cantidad_signed: hasSigned ? signedFromRow : qty * sign,
-          afecta_stock: clean(m.afecta_stock) || 'SI',
-        };
-      })
-      .filter((m) => !isInvalidLegacyLot(m.producto, m.lote));
-    const legacyTransferEntries = buildMissingTransferEntryMovements(canetBaseMovements, {
-      existingMovements: canetBaseMovements,
-      allowedDestinations: CANET_MASTER_WAREHOUSE_ORDER,
-      idOffset: 1700000000,
-      source: 'legacy_transfer_auto_in',
-      normalizeProduct: (value) => clean(value),
-      normalizeLot: (value, movement) => canonicalLot(clean((movement as any).producto), clean(value)),
-      normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
-    }) as Movement[];
-    const huarteTransferEntries = buildMissingTransferEntryMovements(huarteMovimientosShared as Movement[], {
-      existingMovements: [...canetBaseMovements, ...legacyTransferEntries],
-      allowedDestinations: CANET_MASTER_WAREHOUSE_ORDER,
-      idOffset: 1800000000,
-      source: 'huarte_transfer_auto_in',
-      normalizeProduct: (value) => clean(value),
-      normalizeLot: (value, movement) => canonicalLot(clean((movement as any).producto), clean(value)),
-      normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
-    }) as Movement[];
-    return [...canetBaseMovements, ...legacyTransferEntries, ...huarteTransferEntries];
-  }, [canetKnownActiveLotRows, huarteMovimientosShared, movimientos, signByType]);
+  const normalizedMovements = useMemo(
+    () => normalizeCanetMovements(canetKnownActiveLotRows, movimientos, huarteMovimientosShared, signByType),
+    [canetKnownActiveLotRows, huarteMovimientosShared, movimientos, signByType],
+  );
 
   // Canet and Huarte are independent inventories. Transfers are represented
   // by explicit paired movements, not by live mirrored rows.
@@ -1911,41 +1792,11 @@ function InventoryPage() {
     }
     return latest;
   }, [canetMonthlyClosures]);
-  const monthlyCloseRowsAsBaseMovements = useCallback((snapshot: InventoryMonthlyCloseSnapshot | null | undefined) => {
-    if (!snapshot) return [] as Movement[];
-    return snapshot.rows.map((row, index) => ({
-      id: `monthly-close-${snapshot.id}-${index}` as any,
-      fecha: monthEndInputValue(snapshot.monthKey),
-      tipo_movimiento: 'cierre_base',
-      producto: clean(row.producto),
-      lote: clean(row.lote),
-      cantidad: Math.max(0, toNum(row.stock)),
-      bodega: normalizeWarehouseAlias(row.bodega),
-      cliente: '',
-      destino: '',
-      notas: `Base congelada ${snapshot.monthLabel}`,
-      afecta_stock: 'SI',
-      signo: 1,
-      cantidad_signed: Math.max(0, toNum(row.stock)),
-      created_at: snapshot.closedAt,
-      updated_at: snapshot.closedAt,
-      updated_by: snapshot.closedBy,
-      source: 'monthly_close_base',
-    })) as Movement[];
-  }, []);
-  const buildStockBaseFromSnapshot = useCallback((snapshot: InventoryMonthlyCloseSnapshot | null | undefined, end: Date | null | undefined) => {
-    if (!end) return null;
-    if (!snapshot) return null;
-    const baselineEnd = monthEndDateFromKey(snapshot.monthKey);
-    if (!baselineEnd) return null;
-    const movementsAfterBaseline = normalizedMovements.filter((movement) => {
-      if (clean(movement.afecta_stock).toUpperCase() !== 'SI') return false;
-      const movementDate = dateFromAny(clean(movement.fecha));
-      if (!movementDate) return false;
-      return movementDate.getTime() > baselineEnd.getTime() && movementDate.getTime() <= end.getTime();
-    });
-    return [...monthlyCloseRowsAsBaseMovements(snapshot), ...movementsAfterBaseline];
-  }, [monthlyCloseRowsAsBaseMovements, normalizedMovements]);
+  const buildStockBaseFromSnapshot = useCallback(
+    (snapshot: InventoryMonthlyCloseSnapshot | null | undefined, end: Date | null | undefined) =>
+      canetStockAfterClose(snapshot, end, normalizedMovements),
+    [normalizedMovements],
+  );
   const buildStockBaseFromMonthlyClose = useCallback((end: Date | null | undefined, options: { forceFrozenMonth?: boolean } = {}) => {
     if (!end) return null;
     const selectedClosedMonth = options.forceFrozenMonth && closeMonthKey
@@ -2014,28 +1865,8 @@ function InventoryPage() {
 
   const stockByPLB = useMemo(() => {
     const selectedWarehouse = warehouseFilter ? normalizeWarehouseAlias(warehouseFilter).toUpperCase() : '';
-    return calculateInventoryStockSnapshot(stockBaseVisible, {
-      scope: 'canet',
-      normalizeProduct: (value) => clean(value),
-      normalizeLot: (value) => clean(value),
-      normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
-      includeMovement: (movement) => {
-        const bodega = normalizeWarehouseAlias(clean(movement.bodega));
-        if (selectedWarehouse && bodega.toUpperCase() !== selectedWarehouse) return false;
-        return !isHuarteMirrorWarehouse(bodega);
-      },
-      floorNegativeRunningBalance: true,
-      rowTransform: (row) => {
-        const safeStock = Math.max(0, toNum(row.stock));
-        if (isForcedAgotadoLot(row.producto, row.lote)) {
-          return { ...row, stock: 0 };
-        }
-        return { ...row, stock: safeStock };
-      },
-      rowFilter: (row) => !hiddenLotKeySet.has(lotKeyOf(row.producto, row.lote)) && toNum(row.stock) > 0,
-    }).rows
-      .filter((row) => toNum(row.stock) > 0)
-      .sort((a, b) => a.producto.localeCompare(b.producto) || a.lote.localeCompare(b.lote) || a.bodega.localeCompare(b.bodega));
+    return canetStockRows(stockBaseVisible, selectedWarehouse, (producto, lote) =>
+      hiddenLotKeySet.has(lotKeyOf(producto, lote)) || isForcedAgotadoLot(producto, lote));
   }, [hiddenLotKeySet, stockBaseVisible, warehouseFilter]);
 
   const monthlyCloseRows = useMemo(() => {
@@ -2733,9 +2564,7 @@ function InventoryPage() {
     const map = new Map<string, number>();
     for (const m of normalizedMovements) {
       if (clean(m.afecta_stock).toUpperCase() !== 'SI') continue;
-      const tipo = normalizeSearch(clean(m.tipo_movimiento));
-      if (!tipo.includes('ensambl')) continue;
-      const qty = Math.max(0, toNum(m.cantidad_signed));
+      const qty = finishedBoxes(m, boxFactor(m.producto, inventoryProductMetaByCode.get(clean(m.producto))?.vialesPorCaja));
       if (qty <= 0) continue;
       const producto = clean(m.producto);
       const lote = canonicalLotForProduct(canonicalKnownCanetLotRows, producto, clean(m.lote));
@@ -2744,7 +2573,7 @@ function InventoryPage() {
       map.set(key, (map.get(key) || 0) + qty);
     }
     return map;
-  }, [canonicalKnownCanetLotRows, normalizedMovements]);
+  }, [canonicalKnownCanetLotRows, normalizedMovements, inventoryProductMetaByCode]);
 
   const assemblyBoxesSpainByProductLotToken = useMemo(() => {
     const map = new Map<string, number>();
@@ -2836,10 +2665,12 @@ function InventoryPage() {
       const seedViales = toVialesNum((seedLotByKey.get(key) as any)?.viales_recibidos);
       const inferredViales = inferredLotVialesByKey.get(key) || 0;
       const correctedViales = LOT_VIALES_CORRECTIONS.get(key) || 0;
-      map.set(key, Math.max(currentViales, seedViales, inferredViales, correctedViales));
+      const traced = tracedLots.get(key);
+      map.set(key, traced ? vialCount(traced.deliveryNoteQuantity || traced.quantity)
+        : Math.max(currentViales, seedViales, inferredViales, correctedViales));
     }
     return map;
-  }, [inferredLotVialesByKey, seedLotByKey, visibleLotes]);
+  }, [inferredLotVialesByKey, seedLotByKey, visibleLotes, tracedLots]);
 
   const effectiveLotCaducityByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -2850,10 +2681,10 @@ function InventoryPage() {
       const key = lotKeyOf(producto, lote);
       const currentCaducity = clean((row as any).fecha_caducidad);
       const seedCaducity = clean((seedLotByKey.get(key) as any)?.fecha_caducidad);
-      map.set(key, currentCaducity || seedCaducity || '');
+      map.set(key, tracedLots.has(key) ? currentCaducity : currentCaducity || seedCaducity || '');
     }
     return map;
-  }, [seedLotByKey, visibleLotes]);
+  }, [seedLotByKey, visibleLotes, tracedLots]);
 
   const controlStockRows = useMemo(() => {
     const productMeta = new Map<string, { vialesPorCaja: number; consumoMensual: number; modo: string }>();
@@ -2861,7 +2692,7 @@ function InventoryPage() {
       const code = clean(p.producto);
       if (!code) continue;
       productMeta.set(code, {
-        vialesPorCaja: toNum(p.viales_por_caja),
+        vialesPorCaja: boxFactor(p.producto, p.viales_por_caja),
         consumoMensual: toNum(p.consumo_mensual_cajas),
         modo: clean(p.modo_stock).toUpperCase(),
       });
@@ -2887,17 +2718,11 @@ function InventoryPage() {
         const meta = productMeta.get(producto) || { vialesPorCaja: 0, consumoMensual: 0, modo: 'DIRECTO' };
         const vialesRecibidos = effectiveLotVialesByKey.get(lotKeyOf(producto, lote)) || 0;
         const stockActualCajas = toNum(stockByProductLot.get(`${producto}|${lote}`) || 0);
-        const cajasPotencialesRaw =
-          meta.modo === 'ENSAMBLAJE' && meta.vialesPorCaja > 0
-            ? vialesRecibidos / meta.vialesPorCaja
-            : 0;
-        const lotFinalizado = lotAssemblyFinalizedByKey.get(lotKeyOf(producto, lote)) === 'SI';
+        const key = lotKeyOf(producto, lote);
+        const lotFinalizado = lotAssemblyFinalizedByKey.get(key) === 'SI';
         const estadoLote = normalizeLotState(l.estado);
-        const cajasEnsambladas = Math.min(
-          Math.max(0, cajasPotencialesRaw),
-          Math.max(0, toNum(assemblyBoxesByProductLotToken.get(lotKeyOf(producto, lote)) || 0)),
-        );
-        const cajasPotenciales = estadoLote === 'AGOTADO' || lotFinalizado ? 0 : Math.max(0, cajasPotencialesRaw - cajasEnsambladas);
+        const cajasPotenciales = lotBalance(vialesRecibidos, meta.vialesPorCaja, assemblyBoxesByProductLotToken.get(key) || 0,
+          productionByLot.get(key) || 0, 0, estadoLote === 'AGOTADO' || lotFinalizado).potential;
         const coberturaMeses =
           meta.consumoMensual > 0
             ? (stockActualCajas + cajasPotenciales) / meta.consumoMensual
@@ -2932,7 +2757,7 @@ function InventoryPage() {
       .filter((r: any) => (productFilters.length > 0 ? productFilters.includes(r.producto) : true))
       .filter((r: any) => (controlSemaforoFilter ? r.semaforo === controlSemaforoFilter : true))
       .sort((a: any, b: any) => a.producto.localeCompare(b.producto) || a.lote.localeCompare(b.lote));
-  }, [effectiveLotVialesByKey, visibleLotes, productos, stockByPLB, productFilters, controlSemaforoFilter]);
+  }, [effectiveLotVialesByKey, visibleLotes, productos, stockByPLB, productFilters, controlSemaforoFilter, productionByLot, assemblyBoxesByProductLotToken, lotAssemblyFinalizations]);
 
   const stockControlTables = useMemo(() => {
     const matchesScope = (producto: string, lote: string) => {
@@ -2945,141 +2770,11 @@ function InventoryPage() {
       }
       return true;
     };
-    const canetLotsByProduct = new Map<string, string[]>();
-    const allCanetLots: string[] = [];
-    for (const l of visibleLotes) {
-      const producto = clean(l.producto);
-      const lote = clean(l.lote);
-      if (!producto || !lote) continue;
-      allCanetLots.push(lote);
-      if (!canetLotsByProduct.has(producto)) canetLotsByProduct.set(producto, []);
-      const list = canetLotsByProduct.get(producto)!;
-      if (!list.includes(lote)) list.push(lote);
-    }
-    const canonicalCanetLot = (productoRaw: string, loteRaw: string) => {
-      const producto = clean(productoRaw);
-      const lote = clean(loteRaw);
-      if (isInvalidLegacyLot(producto, lote)) return lote;
-      if (!producto || !lote) return lote;
-      const token = normalizeLotCompareToken(lote);
-      const productLots = canetLotsByProduct.get(producto) || [];
-      const productMatches = productLots.filter((candidate) => normalizeLotCompareToken(candidate).endsWith(token));
-      if (productMatches.length > 0) {
-        const preferred = [...productMatches].sort((a, b) => clean(b).length - clean(a).length)[0];
-        if (preferred) return preferred;
-      }
-      const globalMatches = allCanetLots.filter((candidate) => normalizeLotCompareToken(candidate).endsWith(token));
-      if (globalMatches.length === 1) return globalMatches[0];
-      return lote;
-    };
-    const canetStockByLot = new Map<string, number>();
-    const sellableStockByLot = new Map<string, number>();
-    const sellableStockBreakdownByLot = new Map<string, Map<string, number>>();
-    const addSellableStock = (producto: string, lote: string, bodega: string, stock: number) => {
-      const safeStock = Math.max(0, toNum(stock));
-      if (safeStock <= 0) return;
-      if (!SELLABLE_STOCK_WAREHOUSE_SET.has(bodega)) return;
-      const key = `${producto}|${lote}`;
-      sellableStockByLot.set(key, (sellableStockByLot.get(key) || 0) + safeStock);
-      if (!sellableStockBreakdownByLot.has(key)) sellableStockBreakdownByLot.set(key, new Map<string, number>());
-      const byWarehouse = sellableStockBreakdownByLot.get(key)!;
-      byWarehouse.set(bodega, (byWarehouse.get(bodega) || 0) + safeStock);
-    };
-    for (const row of stockByPLB) {
-      const producto = clean(row.producto);
-      if (isInvalidLegacyLot(producto, clean(row.lote))) continue;
-      const lote = canonicalCanetLot(producto, clean(row.lote));
-      if (!producto || !lote || !matchesScope(producto, lote)) continue;
-      const bodega = normalizeWarehouseAlias(clean(row.bodega)).toUpperCase();
-      const stock = Math.max(0, toNum(row.stock));
-      if (bodega === 'CANET') {
-        const key = `${producto}|${lote}`;
-        canetStockByLot.set(key, (canetStockByLot.get(key) || 0) + stock);
-      }
-      addSellableStock(producto, lote, bodega, stock);
-    }
-
-    const huarteRawStockByPLB = new Map<string, number>();
-    for (const m of huarteMovimientosShared) {
-      if (clean(m?.afecta_stock || 'SI').toUpperCase() !== 'SI') continue;
-      const d = dateFromAny(clean(m?.fecha));
-      if (periodEnd && d && d > periodEnd) continue;
-      const producto = clean(m?.producto);
-      if (isInvalidLegacyLot(producto, clean(m?.lote))) continue;
-      const lote = canonicalCanetLot(producto, clean(m?.lote));
-      if (!producto || !lote || !matchesScope(producto, lote)) continue;
-      const bodega = normalizeWarehouseAlias(clean(m?.bodega)).toUpperCase();
-      // Keep this aligned with Inventario Huarte visual stock sign inference.
-      const signed = inferSignedQuantityLoose({
-        cantidad: toNum(m?.cantidad),
-        cantidad_signed: m?.cantidad_signed,
-        signo: toNum(m?.signo),
-        tipo_movimiento: clean(m?.tipo_movimiento),
-      });
-      const key = `${producto}|${lote}|${bodega}`;
-      huarteRawStockByPLB.set(key, (huarteRawStockByPLB.get(key) || 0) + signed);
-    }
-
-    // Reproduce "visual stock" behavior: stock is shown by bodega and clipped to non-negative.
-    const huarteVisualTotalByLot = new Map<string, number>();
-    const huarteVisualCanetByLot = new Map<string, number>();
-    const huarteVisualHuarteOnlyByLot = new Map<string, number>();
-    const huarteVisualSellableByLot = new Map<string, number>();
-    for (const [key, raw] of huarteRawStockByPLB.entries()) {
-      const [producto, lote, bodega] = key.split('|');
-      const safeStock = Math.max(0, Math.round(toNum(raw)));
-      if (safeStock <= 0) continue;
-      const lotKey = `${producto}|${lote}`;
-      huarteVisualTotalByLot.set(lotKey, (huarteVisualTotalByLot.get(lotKey) || 0) + safeStock);
-      if (bodega === 'CANET') {
-        huarteVisualCanetByLot.set(lotKey, (huarteVisualCanetByLot.get(lotKey) || 0) + safeStock);
-      }
-      if (isHuarteAlias(bodega)) {
-        huarteVisualHuarteOnlyByLot.set(lotKey, (huarteVisualHuarteOnlyByLot.get(lotKey) || 0) + safeStock);
-      }
-      if (bodega === 'HUARTE') {
-        huarteVisualSellableByLot.set(lotKey, (huarteVisualSellableByLot.get(lotKey) || 0) + safeStock);
-      }
-    }
-    const huarteVisualCacheByLot = new Map<string, number>();
-    const huarteVisualCacheCanetByLot = new Map<string, number>();
-    const huarteVisualCacheHuarteByLot = new Map<string, number>();
-    const huarteVisualCacheSellableByLot = new Map<string, number>();
-    const hasCacheBreakdown = !!(
-      huarteVisualStockByLotCache &&
-      clean(huarteVisualStockByLotCache.monthKey) === clean(periodFileKey) &&
-      huarteVisualStockByLotCache.byLotBodega &&
-      Object.keys(huarteVisualStockByLotCache.byLotBodega).length > 0
-    );
-    if (huarteVisualStockByLotCache && clean(huarteVisualStockByLotCache.monthKey) === clean(periodFileKey)) {
-      Object.entries(huarteVisualStockByLotCache.byLot || {}).forEach(([key, value]) => {
-        const [producto, lote] = key.split('|');
-        if (!producto || !lote || !matchesScope(producto, lote)) return;
-        huarteVisualCacheByLot.set(`${producto}|${lote}`, Math.max(0, toNum(value)));
-      });
-      Object.entries(huarteVisualStockByLotCache.byLotBodega || {}).forEach(([key, value]) => {
-        const [producto, lote, bodegaRaw] = key.split('|');
-        if (!producto || !lote || !bodegaRaw || !matchesScope(producto, lote)) return;
-        const bodega = normalizeWarehouseAlias(bodegaRaw).toUpperCase();
-        const lotKey = `${producto}|${lote}`;
-        const safe = Math.max(0, toNum(value));
-        if (bodega === 'CANET') {
-          huarteVisualCacheCanetByLot.set(lotKey, (huarteVisualCacheCanetByLot.get(lotKey) || 0) + safe);
-        }
-        if (isHuarteAlias(bodega)) {
-          huarteVisualCacheHuarteByLot.set(lotKey, (huarteVisualCacheHuarteByLot.get(lotKey) || 0) + safe);
-        }
-        if (bodega === 'HUARTE') {
-          huarteVisualCacheSellableByLot.set(lotKey, (huarteVisualCacheSellableByLot.get(lotKey) || 0) + safe);
-        }
-      });
-    }
-    const huarteSellableSource = hasCacheBreakdown ? huarteVisualCacheSellableByLot : huarteVisualSellableByLot;
-    for (const [key, stock] of huarteSellableSource.entries()) {
-      const [producto, lote] = key.split('|');
-      if (!producto || !lote || !matchesScope(producto, lote)) continue;
-      addSellableStock(producto, lote, 'HUARTE', stock);
-    }
+    const {
+      canetStockByLot, sellableStockByLot, sellableStockBreakdownByLot,
+      huarteVisualTotalByLot, huarteVisualCacheByLot, hasCacheBreakdown,
+      huarteVisualCacheCanetByLot, huarteVisualCanetByLot, huarteVisualCacheHuarteByLot, huarteVisualHuarteOnlyByLot
+    } = stockControlByLot(visibleLotes, stockByPLB, huarteMovimientosShared, periodEnd, periodFileKey, huarteVisualStockByLotCache, matchesScope);
 
     const productMeta = new Map<
       string,
@@ -3099,7 +2794,7 @@ function InventoryPage() {
         stockOptimo: toNum(p.stock_opt || p.stock_optimo),
         consumoMensual: toNum(p.consumo_mensual_cajas),
         modo: clean(p.modo_stock).toUpperCase(),
-        vialesPorCaja: toNum(p.viales_por_caja),
+        vialesPorCaja: boxFactor(p.producto, p.viales_por_caja),
       });
     }
 
@@ -3200,6 +2895,8 @@ function InventoryPage() {
     >();
 
     for (const [key, base] of lotBase.entries()) {
+      const lotKey = lotKeyOf(base.producto, base.lote);
+      if (hiddenLotKeySet.has(lotKey)) continue;
       const meta = productMeta.get(base.producto) || {
         stockMin: 0,
         stockOptimo: 0,
@@ -3222,28 +2919,11 @@ function InventoryPage() {
       const stockCanetVendible = Math.max(0, toNum(sellableBreakdown.get('CANET') || 0));
       const stockHuarteVendible = Math.max(0, toNum(sellableBreakdown.get('HUARTE') || 0));
       const stockMasBorrasVendible = Math.max(0, toNum(sellableBreakdown.get('MAS BORRAS') || 0));
-      // 1) Convertir ingreso a cajas (compuestos) o mantener directo.
-      const ingresoEnCajas =
-        meta.modo === 'ENSAMBLAJE' && meta.vialesPorCaja > 0
-          ? base.viales / meta.vialesPorCaja
-          : base.viales;
-      const ensambladasEsp = Math.max(0, toNum(assemblyBoxesSpainByProductLotToken.get(key) || 0));
-      const ensambladasCol = Math.max(0, toNum(assemblyBoxesColombiaByProductLotToken.get(key) || 0));
-      const cajasEnsambladasMovidas = Math.min(
-        Math.max(0, ingresoEnCajas),
-        Math.max(0, ensambladasEsp + ensambladasCol),
-      );
-      // Regla principal:
-      // - si el lote está finalizado o agotado, la marca del lote manda y el potencial queda en 0
-      // - si sigue abierto, el potencial se calcula con lo ya ensamblado en movimientos
-      const salidas =
-        lotState === 'AGOTADO' || lotAssemblyFinalized
-          ? ingresoEnCajas
-          : cajasEnsambladasMovidas;
-      const potencialCajas =
-        lotState === 'AGOTADO' || lotAssemblyFinalized
-          ? 0
-          : Math.max(0, ingresoEnCajas - cajasEnsambladasMovidas);
+      const ensambladasEsp = assemblyBoxesSpainByProductLotToken.get(lotKey) || 0;
+      const ensambladasCol = assemblyBoxesColombiaByProductLotToken.get(lotKey) || 0;
+      const salidas = assemblyBoxesByProductLotToken.get(lotKey) || 0;
+      const potencialCajas = lotBalance(base.viales, meta.vialesPorCaja, salidas, productionByLot.get(lotKey) || 0,
+        0, lotState === 'AGOTADO' || lotAssemblyFinalized).potential;
       const stockOptimo = Math.max(0, meta.stockOptimo);
       const consumoMes = Math.max(0, meta.consumoMensual);
       const stockDisponibleTotalLot = Math.max(0, stockVendible + potencialCajas);
@@ -3382,7 +3062,7 @@ function InventoryPage() {
       rows.sort((a, b) => a.producto.localeCompare(b.producto));
     return {
       potentialRows: sortByProduct(potentialRows.filter((row) => row.estadoStock !== 'AGOTADO')),
-      potentialLotRows: sortByProductLot(potentialLotRows.filter((row) => row.estadoStock !== 'AGOTADO' && toNum(row.stockCHP) > 0)),
+      potentialLotRows: sortByProductLot(potentialLotRows.filter((row) => row.estadoStock !== 'AGOTADO' && (toNum(row.stockCHP) > 0 || row.potencialCajas > 0))),
       canetHuarteRows: sortByProductLot(canetHuarteRows),
       canetRows: sortByProductLot(canetRows),
     };
@@ -3400,9 +3080,9 @@ function InventoryPage() {
     lotFilter,
     quickSearch,
     controlSemaforoFilter,
-    isHuarteAlias,
     assemblyBoxesSpainByProductLotToken,
     assemblyBoxesColombiaByProductLotToken,
+    assemblyBoxesByProductLotToken, productionByLot, hiddenLotKeySet,
   ]);
 
   const stockControlDecisionRows = useMemo(() => {
@@ -3839,6 +3519,7 @@ function InventoryPage() {
       normalizeLot: (value) => clean(value),
       normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
       signedQuantity: signedFromMovement,
+      rowFilter: row => !hiddenLotKeySet.has(lotKeyOf(row.producto, row.lote)),
     }).rows;
 
     const mountedByProduct = new Map<string, number>();
@@ -3868,7 +3549,7 @@ function InventoryPage() {
       const code = clean(p.producto);
       if (!code) continue;
       productMeta.set(code, {
-        vialesPorCaja: toNum(p.viales_por_caja),
+        vialesPorCaja: boxFactor(p.producto, p.viales_por_caja),
         consumoMensual: toNum(p.consumo_mensual_cajas),
         modo: clean(p.modo_stock).toUpperCase(),
       });
@@ -3883,14 +3564,13 @@ function InventoryPage() {
       const lote = clean(l.lote);
       if (!producto) continue;
       const meta = productMeta.get(producto);
-      if (!meta || meta.modo !== 'ENSAMBLAJE' || meta.vialesPorCaja <= 0) continue;
+      if (!meta || meta.vialesPorCaja <= 0) continue;
       const lotKey = lotKeyOf(producto, lote);
       const lotState = lotStateByKey.get(lotKey) || 'ACTIVO';
       const lotAssemblyFinalized = lotAssemblyFinalizedByKey.get(lotKey) === 'SI';
-      const potential =
-        lotState === 'AGOTADO' || lotAssemblyFinalized
-          ? 0
-          : (effectiveLotVialesByKey.get(lotKey) || 0) / meta.vialesPorCaja;
+      const potential = lotBalance(effectiveLotVialesByKey.get(lotKey) || 0, meta.vialesPorCaja,
+        assemblyBoxesByProductLotToken.get(lotKey) || 0, productionByLot.get(lotKey) || 0, 0,
+        lotState === 'AGOTADO' || lotAssemblyFinalized).potential;
       potentialByProduct.set(producto, (potentialByProduct.get(producto) || 0) + Math.max(0, potential));
       if (!potentialByProductLote.has(producto)) potentialByProductLote.set(producto, new Map<string, number>());
       const byLote = potentialByProductLote.get(producto)!;
@@ -4006,11 +3686,11 @@ function InventoryPage() {
       globalStockByProductLot,
       globalStockByProductLotBodega,
     };
-  }, [effectiveLotVialesByKey, productos, visibleLotes]);
+  }, [effectiveLotVialesByKey, productos, visibleLotes, lotAssemblyFinalizations, productionByLot, assemblyBoxesByProductLotToken, movimientos, huarteMovimientosShared, hiddenLotKeySet]);
 
   useEffect(() => {
     // Prevent write saturation: only admins publish shared dashboard snapshots.
-    if (!actorIsAdmin) return;
+    if (!actorIsAdmin || loadingDossier || loadingDamage || dossierRead.syncError || damageRead.syncError) return;
     const payload = {
       canetVisibleStockSource: 'dashboard_stock_by_plb_v2',
       criticalProducts: riskyProductsSummary.slice(0, 12).map((r) => ({
@@ -4133,7 +3813,7 @@ function InventoryPage() {
     setInventoryAlertsShared,
     setInventoryStockControlSnapshotShared,
     stockControlTables,
-    actorIsAdmin,
+    actorIsAdmin, loadingDossier, loadingDamage, dossierRead.syncError, damageRead.syncError,
   ]);
 
   const inferredMissingCanetLots = useMemo(() => {
@@ -4193,6 +3873,7 @@ function InventoryPage() {
     deletedLotKeySet,
     hiddenLotKeySet,
     inferredLotVialesByKey,
+    tracedLots,
     lotes,
     lotAssemblyFinalizations,
     visibleLotes,
@@ -4200,7 +3881,14 @@ function InventoryPage() {
     stockByProductLotToken,
   ]);
 
+  // A stock consultation must not publish repairs from the initial seed while the catalog loads.
+  const canRepairLots = tab !== 'control_stock' && !loadingLotes && !loadingDossier && !loadingDeletedLotKeys
+    && !loadingArchivedLotEntries && !loadingLotAssemblyFinalizations && !movimientosLoading && !huarteMovimientosLoading
+    && !canetDB.lastError && !huarteDB.lastError && ![readLotes, dossierRead, readDeletedLotKeys,
+      readArchivedLotEntries, readLotAssemblyFinalizations].some(read => read.syncError);
+
   useEffect(() => {
+    if (!canRepairLots) return;
     if (!Array.isArray(lotes) || lotes.length === 0) return;
     const cleaned = dedupeCanonicalCanetLots(lotes);
     const fingerprint = (rows: GenericRow[]) =>
@@ -4222,9 +3910,10 @@ function InventoryPage() {
         .join('||');
     if (fingerprint(cleaned) === fingerprint(lotes)) return;
     setLotes(cleaned);
-  }, [lotes, setLotes]);
+  }, [canRepairLots, lotes, setLotes]);
 
   useEffect(() => {
+    if (!canRepairLots) return;
     if (inferredMissingCanetLots.length === 0) return;
     setLotes((prev) => {
       const existing = new Set<string>();
@@ -4239,9 +3928,10 @@ function InventoryPage() {
       if (toAppend.length === 0) return prev;
       return [...toAppend, ...prev];
     });
-  }, [inferredMissingCanetLots, setLotes]);
+  }, [canRepairLots, inferredMissingCanetLots, setLotes]);
 
   useEffect(() => {
+    if (!canRepairLots) return;
     if (!lotes || lotes.length === 0) return;
 
     let changed = false;
@@ -4252,6 +3942,7 @@ function InventoryPage() {
       if (!producto || !lote) return row;
 
       const key = lotKeyOf(producto, lote);
+      if (tracedLots.has(key)) return row;
       const fromSeed = seedLotByKey.get(key);
       const currentViales = toVialesNum((row as any).viales_recibidos);
       const seedViales = toVialesNum((fromSeed as any)?.viales_recibidos);
@@ -4318,9 +4009,11 @@ function InventoryPage() {
       setLotes(repaired);
     }
   }, [
+    canRepairLots,
     assemblyBoxesByProductLotToken,
     canonicalKnownCanetLotRows,
     inferredLotVialesByKey,
+    tracedLots,
     lotes,
     seedLotByKey,
     setLotes,
@@ -4335,6 +4028,7 @@ function InventoryPage() {
   );
 
   useEffect(() => {
+    if (!canRepairLots) return;
     if (!Array.isArray(lotAssemblyFinalizations) || lotAssemblyFinalizations.length === 0) return;
     const latestByKey = new Map<string, LotAssemblyFinalizationEntry>();
     for (const entry of lotAssemblyFinalizations) {
@@ -4378,7 +4072,7 @@ function InventoryPage() {
     if (changed) {
       setLotes(repaired);
     }
-  }, [lotAssemblyFinalizations, lotes, setLotes]);
+  }, [canRepairLots, lotAssemblyFinalizations, lotes, setLotes]);
 
   const lotOptionsForForm = useMemo(() => {
     const editingMovement = editingId ? normalizedMovements.find((m) => m.id === editingId) : null;
@@ -4542,6 +4236,9 @@ function InventoryPage() {
     canetKnownActiveLotRows,
   ]);
 
+  const [deliveryReceipts, , receiptsLoading, receiptsSync] = useDeliveryReceipts(actorId);
+  const receiptsReady = !receiptsLoading && !receiptsSync.syncError && !['saving', 'error'].includes(receiptsSync.status);
+  const deliveryStatus = useMemo(() => movementDeliveryLookup(deliveryReceipts, receiptsReady), [deliveryReceipts, receiptsReady]);
   const visibleMovements = useMemo(() => {
     const base = periodHasDateFilter ? monthMovements : normalizedMovements.filter((m) => movementMatchesFilters(m, false));
     return [...base].sort((a, b) => {
@@ -5873,18 +5570,16 @@ function InventoryPage() {
     emitSuccessFeedback('Movimiento cartonaje registrado con éxito.');
   };
 
+  const movementHeaders = ['Fecha', 'Tipo', 'Producto', 'Lote', 'Cantidad', 'Bodega', 'Cliente', 'Destino', 'Entregado', 'Notas'];
+  const movementRows = () => visibleMovements.map((m) => [m.fecha, m.tipo_movimiento, m.producto, m.lote, m.cantidad_signed ?? m.cantidad, m.bodega, m.cliente || '', m.destino || '', deliveryStatus(m), m.notas || '']);
   const downloadMovements = async () => {
-    const headers = ['Fecha', 'Tipo', 'Producto', 'Lote', 'Cantidad', 'Bodega', 'Cliente', 'Destino', 'Notas'];
-    const rows = visibleMovements.map((m) => [m.fecha, m.tipo_movimiento, m.producto, m.lote, m.cantidad_signed ?? m.cantidad, m.bodega, m.cliente || '', m.destino || '', m.notas || '']);
-    openTablePdf('Inventario - Movimientos', `inventario-movimientos-${periodFileKey}.pdf`, headers, rows);
+    openTablePdf('Inventario - Movimientos', `inventario-movimientos-${periodFileKey}.pdf`, movementHeaders, movementRows());
     await notifyAnabela(`${actorName} descargó movimientos de Inventario (${periodFileKey}).`);
     appendAudit('Descarga PDF', `Movimientos (${periodFileKey})`);
     emitSuccessFeedback('PDF generado con éxito.');
   };
   const downloadMovementsExcel = async () => {
-    const headers = ['Fecha', 'Tipo', 'Producto', 'Lote', 'Cantidad', 'Bodega', 'Cliente', 'Destino', 'Notas'];
-    const rows = visibleMovements.map((m) => [m.fecha, m.tipo_movimiento, m.producto, m.lote, m.cantidad_signed ?? m.cantidad, m.bodega, m.cliente || '', m.destino || '', m.notas || '']);
-    openTableExcel('Inventario - Movimientos', `inventario-movimientos-${periodFileKey}.xlsx`, headers, rows);
+    openTableExcel('Inventario - Movimientos', `inventario-movimientos-${periodFileKey}.xlsx`, movementHeaders, movementRows());
     await notifyAnabela(`${actorName} descargó Excel de movimientos de Inventario (${periodFileKey}).`);
     appendAudit('Descarga Excel', `Movimientos (${periodFileKey})`);
     emitSuccessFeedback('Excel generado con éxito.');
@@ -7040,14 +6735,17 @@ function InventoryPage() {
               <h3 className="text-lg font-black text-violet-950">Movimientos</h3>
               <div className="flex flex-wrap gap-2">
                 <button onClick={openCreateModal} disabled={!isEditModeActive} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold ${isEditModeActive ? 'bg-violet-600 text-white hover:bg-violet-700' : 'bg-slate-200 text-slate-500 cursor-not-allowed'}`}><Plus size={14} /> Nuevo movimiento</button>
-                <button onClick={() => void downloadMovementsExcel()} className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-700 hover:bg-emerald-100"><Download size={14} /> Excel mes/filtro</button>
-                <button onClick={() => void downloadMovements()} className="inline-flex items-center gap-2 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-sm font-semibold text-violet-700 hover:bg-violet-100"><Download size={14} /> PDF mes/filtro</button>
+                <button disabled={!receiptsReady} onClick={() => void downloadMovementsExcel()} className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-700 hover:bg-emerald-100"><Download size={14} /> Excel mes/filtro</button>
+                <button disabled={!receiptsReady} onClick={() => void downloadMovements()} className="inline-flex items-center gap-2 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-sm font-semibold text-violet-700 hover:bg-violet-100"><Download size={14} /> PDF mes/filtro</button>
               </div>
             </div>
           </div>
 
+          {!receiptsReady && <p className="text-sm font-bold text-amber-900" role="status">
+            {receiptsSync.syncError || receiptsSync.error ? <>No se pudieron confirmar las entregas. <button type="button" className="underline" onClick={receiptsSync.error ? receiptsSync.retry : receiptsSync.refresh}>Reintentar</button></> : 'Sincronizando entregas…'}
+          </p>}
           <SimpleDataTable
-            headers={['Fecha', 'Tipo', 'Producto', 'Lote', 'Bodega', 'Cantidad', 'Cliente', 'Destino', 'Notas', 'Últ. edición', 'Acciones']}
+            headers={['Fecha', 'Tipo', 'Producto', 'Lote', 'Bodega', 'Cantidad', 'Cliente', 'Destino', 'Entregado', 'Notas', 'Últ. edición', 'Acciones']}
             rows={visibleMovementsLast7Days.map((m) => [
               m.fecha,
               m.tipo_movimiento,
@@ -7057,6 +6755,7 @@ function InventoryPage() {
               m.cantidad_signed ?? m.cantidad,
               m.cliente || '-',
               m.destino || '-',
+              deliveryStatus(m),
               m.notas || '-',
               `${m.updated_by || '-'} ${m.updated_at ? `· ${new Date(m.updated_at).toLocaleDateString('es-ES')}` : ''}`,
               <div key={`act-${m.id}`} className="flex items-center gap-1">
@@ -7364,7 +7063,8 @@ function InventoryPage() {
                     Archivados / agotados ({archivedLotes.length})
                   </button>
                 </div>
-                <button onClick={openLotCreateModal} disabled={!isEditModeActive} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold ${isEditModeActive ? 'bg-violet-600 text-white hover:bg-violet-700' : 'bg-slate-200 text-slate-500 cursor-not-allowed'}`}><Plus size={14} /> Añadir lote</button>
+                {managesTraceability ? <Link className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-bold text-white" to="/dossier-trazabilidad?alta=1">Añadir en Trazabilidad</Link> :
+                <button onClick={openLotCreateModal} disabled={!isEditModeActive} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold ${isEditModeActive ? 'bg-violet-600 text-white hover:bg-violet-700' : 'bg-slate-200 text-slate-500 cursor-not-allowed'}`}><Plus size={14} /> Añadir lote</button>}
               </div>
             </div>
           </div>
@@ -7378,7 +7078,7 @@ function InventoryPage() {
                   lotAssemblyFinalizedByProductLot.get(lotKey) === 'SI' ||
                   normalizeEnsamblajeFinalizado((l as any).ensamblaje_finalizado) === 'SI';
                 const storedViales = toVialesNum((l as any).viales_recibidos);
-                const vialesDisplay = storedViales || effectiveLotVialesByKey.get(lotKey);
+                const vialesDisplay = effectiveLotVialesByKey.get(lotKey) ?? storedViales;
                 const caducityDisplay = effectiveLotCaducityByKey.get(lotKey) || clean(l.fecha_caducidad);
                 const archivedEntry = archivedLotEntryByKey.get(lotKey);
                 return [
@@ -7402,7 +7102,7 @@ function InventoryPage() {
                   vialesDisplay > 0 ? formatVialesForInput(String(vialesDisplay)) : '-',
                   formatDateForDisplay(caducityDisplay),
                   archivedEntry?.archivedAt ? formatDateForDisplay(archivedEntry.archivedAt) : '-',
-                  <div key={`arch-lot-actions-${idx}`} className="flex flex-wrap items-center gap-1">
+                  managesTraceability ? traceLink(l) : <div key={`arch-lot-actions-${idx}`} className="flex flex-wrap items-center gap-1">
                     <button
                       disabled={!isEditModeActive}
                       onClick={() => void restoreLot(l)}
@@ -7431,7 +7131,7 @@ function InventoryPage() {
                 lotAssemblyFinalizedByProductLot.get(lotKey) === 'SI' ||
                 normalizeEnsamblajeFinalizado((l as any).ensamblaje_finalizado) === 'SI';
               const storedViales = toVialesNum((l as any).viales_recibidos);
-              const vialesDisplay = storedViales || effectiveLotVialesByKey.get(lotKey);
+              const vialesDisplay = effectiveLotVialesByKey.get(lotKey) ?? storedViales;
               const caducityDisplay = effectiveLotCaducityByKey.get(lotKey) || clean(l.fecha_caducidad);
               return [
                 <ProductPill key={`${clean(l.producto)}-${clean(l.lote)}-${idx}`} code={clean(l.producto)} colorMap={productColorMap} />,
@@ -7452,7 +7152,7 @@ function InventoryPage() {
                 vialesDisplay > 0 ? formatVialesForInput(String(vialesDisplay)) : '-',
                 formatDateForDisplay(caducityDisplay),
                 clean(l.semaforo_caducidad) || '-',
-                <div key={`lot-actions-${idx}`} className="flex flex-wrap items-center gap-1">
+                managesTraceability ? traceLink(l) : <div key={`lot-actions-${idx}`} className="flex flex-wrap items-center gap-1">
                   <button disabled={!isEditModeActive} onClick={() => openLotEditModal(l)} className={`rounded-lg p-1.5 ${isEditModeActive ? 'bg-violet-100 text-violet-700 hover:bg-violet-200' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}`}><Pencil size={13} /></button>
                   <button
                     disabled={!isEditModeActive || isForcedAgotadoLot(l.producto, l.lote)}

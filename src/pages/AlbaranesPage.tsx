@@ -3,88 +3,15 @@ import { AlertTriangle, Download, FileSpreadsheet, FileText, FolderOpen, Image a
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
-import { useSharedJsonState } from '../hooks/useSharedJsonState';
+import { useAlbaranes, type AlbaranDamageKind, type AlbaranDocument, type AlbaranDamageEntry, type AlbaranTag, type AlbaranProduct, getDocumentAttachments, getDocumentPrimaryAttachment, getDocumentTitle, compareDocumentLotTitlesDesc } from '../hooks/useAlbaranes';
+import { linkedDocuments, masterLotKey } from '../utils/traceability';
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { CARLOS_EMAIL, DRIVE_FOLDERS } from '../constants';
 import { FileUploader, Attachment } from '../components/FileUploader';
 import { openTableXlsx } from '../utils/tableExport';
 
-type AlbaranDamageKind = 'origen' | 'envio';
-
-type AlbaranDocument = {
-  id: string;
-  title: string;
-  attachment?: Attachment;
-  attachments: Attachment[];
-  note: string;
-  active?: boolean;
-  createdAt: string;
-  updatedAt: string;
-  activeAt?: string;
-  exhaustedAt?: string;
-  createdBy: string;
-  updatedBy?: string;
-  damageHistory: AlbaranDamageEntry[];
-};
-
-type AlbaranDamageEntry = {
-  id: string;
-  documentId?: string;
-  quantity: number;
-  comment: string;
-  attachments: Attachment[];
-  kind: AlbaranDamageKind;
-  createdAt: string;
-  updatedAt: string;
-  createdBy: string;
-  updatedBy?: string;
-};
-
-type AlbaranTag = {
-  id: string;
-  name: string;
-  active: boolean;
-  createdAt: string;
-  updatedAt: string;
-  deletedAt?: string;
-  documents: AlbaranDocument[];
-  damageHistory: AlbaranDamageEntry[];
-};
-
-type AlbaranProduct = {
-  id: string;
-  name: string;
-  createdAt: string;
-  updatedAt: string;
-  tags: AlbaranTag[];
-};
-
-type AlbaranesState = {
-  products: AlbaranProduct[];
-};
-
-const ALBARANES_STATE_KEY = 'albaranes_state_v1';
-
-const emptyState: AlbaranesState = { products: [] };
-
 function clean(value: unknown) {
   return String(value ?? '').trim();
-}
-
-function normalizeAttachment(attachment: any): Attachment | null {
-  const name = clean(attachment?.name);
-  const url = clean(attachment?.url);
-  if (!name || !url) return null;
-  return {
-    name,
-    url,
-    type: clean(attachment?.type) || 'application/octet-stream',
-    size: Number(attachment?.size) || 0,
-  };
-}
-
-function normalizeAttachments(value: any): Attachment[] {
-  const raw = Array.isArray(value) ? value : value ? [value] : [];
-  return raw.map(normalizeAttachment).filter(Boolean) as Attachment[];
 }
 
 function uid(prefix = 'alb') {
@@ -193,29 +120,6 @@ function isAlbaranActive(document: AlbaranDocument) {
   return document.active !== false;
 }
 
-function getDocumentAttachments(document: AlbaranDocument) {
-  return Array.isArray(document.attachments) && document.attachments.length > 0
-    ? document.attachments
-    : document.attachment
-      ? [document.attachment]
-      : [];
-}
-
-function getDocumentPrimaryAttachment(document: AlbaranDocument) {
-  return getDocumentAttachments(document)[0] || null;
-}
-
-function getDocumentTitle(document: AlbaranDocument) {
-  return clean(document.title) || getDocumentPrimaryAttachment(document)?.name || 'Albarán';
-}
-
-function compareDocumentLotTitlesDesc(a: AlbaranDocument, b: AlbaranDocument) {
-  return getDocumentTitle(b).localeCompare(getDocumentTitle(a), 'es', {
-    numeric: true,
-    sensitivity: 'base',
-  });
-}
-
 function sortDocumentsByLotDesc(documents: AlbaranDocument[]) {
   return [...(Array.isArray(documents) ? documents : [])].sort(compareDocumentLotTitlesDesc);
 }
@@ -235,7 +139,7 @@ function getAlbaranStatus(document: AlbaranDocument) {
 }
 
 function getDamageKindLabel(kind: AlbaranDamageKind) {
-  return kind === 'envio' ? 'Envío' : 'Origen';
+  return kind === 'envio' ? 'Envío' : 'Producción';
 }
 
 function getDamageKindTone(kind: AlbaranDamageKind) {
@@ -258,98 +162,324 @@ function safePdfText(value: unknown) {
     .trim();
 }
 
-function normalizeTag(tag: Partial<AlbaranTag> | any, fallbackName = 'General'): AlbaranTag {
-  const now = new Date().toISOString();
-  const rawDocuments = Array.isArray(tag?.documents) ? tag.documents : [];
-  const rawLegacyDamages = Array.isArray(tag?.damageHistory) ? tag.damageHistory : [];
-  const normalizedDocuments = rawDocuments.map((doc: any) => ({
-    id: clean(doc?.id) || uid('doc'),
-    title: clean(doc?.title) || clean(doc?.attachment?.name) || 'Albarán',
-    attachment: normalizeAttachment(doc?.attachment) || undefined,
-    attachments: normalizeAttachments(doc?.attachments || doc?.attachment),
-    note: clean(doc?.note),
-    active: doc?.active !== false,
-    createdAt: clean(doc?.createdAt) || now,
-    updatedAt: clean(doc?.updatedAt) || clean(doc?.createdAt) || now,
-    activeAt: clean(doc?.activeAt) || (doc?.active === false ? '' : clean(doc?.createdAt) || now),
-    exhaustedAt: clean(doc?.exhaustedAt) || '',
-    createdBy: clean(doc?.createdBy) || 'Sistema',
-    updatedBy: clean(doc?.updatedBy) || '',
-    damageHistory: Array.isArray(doc?.damageHistory) ? doc.damageHistory.map((entry: any) => ({
-      id: clean(entry?.id) || uid('dam'),
-      documentId: clean(entry?.documentId) || clean(doc?.id) || '',
-      quantity: Math.abs(Number(entry?.quantity) || 0),
-      comment: clean(entry?.comment),
-      attachments: normalizeAttachments(entry?.attachments),
-      kind: entry?.kind === 'envio' ? 'envio' : 'origen',
-      createdAt: clean(entry?.createdAt) || now,
-      updatedAt: clean(entry?.updatedAt) || clean(entry?.createdAt) || now,
-      createdBy: clean(entry?.createdBy) || 'Sistema',
-      updatedBy: clean(entry?.updatedBy) || '',
-    })) : [],
-  }));
-
-  normalizedDocuments.sort(compareDocumentLotTitlesDesc);
-
-  if (normalizedDocuments.length > 0 && rawLegacyDamages.length > 0) {
-    normalizedDocuments[0] = {
-      ...normalizedDocuments[0],
-      damageHistory: [...rawLegacyDamages.map((entry: any) => ({
-        id: clean(entry?.id) || uid('dam'),
-        quantity: Math.abs(Number(entry?.quantity) || 0),
-        comment: clean(entry?.comment),
-        attachments: normalizeAttachments(entry?.attachments),
-        kind: entry?.kind === 'envio' ? 'envio' : 'origen',
-        documentId: clean(entry?.documentId) || '',
-        createdAt: clean(entry?.createdAt) || now,
-        updatedAt: clean(entry?.updatedAt) || clean(entry?.createdAt) || now,
-        createdBy: clean(entry?.createdBy) || 'Sistema',
-        updatedBy: clean(entry?.updatedBy) || '',
-      })), ...normalizedDocuments[0].damageHistory],
-    };
-  }
-
-  return {
-    id: clean(tag?.id) || uid('tag'),
-    name: clean(tag?.name) || fallbackName,
-    active: tag?.active !== false,
-    createdAt: clean(tag?.createdAt) || now,
-    updatedAt: clean(tag?.updatedAt) || clean(tag?.createdAt) || now,
-    deletedAt: clean(tag?.deletedAt) || '',
-    documents: normalizedDocuments,
-    damageHistory: [],
-  };
-}
-
-function normalizeProduct(product: any): AlbaranProduct {
-  const now = new Date().toISOString();
-  const legacyDocuments = Array.isArray(product?.documents) ? product.documents : [];
-  const legacyDamages = Array.isArray(product?.damageHistory) ? product.damageHistory : [];
-  const normalizedTags = Array.isArray(product?.tags) && product.tags.length > 0
-    ? product.tags.map((tag: any) => normalizeTag(tag, 'General')).filter((tag: AlbaranTag) => !tag.deletedAt)
-    : legacyDocuments.length > 0 || legacyDamages.length > 0
-      ? [normalizeTag({
-          id: uid('tag'),
-          name: 'General',
-          active: true,
-          createdAt: now,
-          updatedAt: now,
-          documents: legacyDocuments,
-          damageHistory: legacyDamages,
-        }, 'General')]
-      : [];
-
-  return {
-    id: clean(product?.id) || uid('prod'),
-    name: clean(product?.name) || 'Producto',
-    createdAt: clean(product?.createdAt) || now,
-    updatedAt: clean(product?.updatedAt) || now,
-    tags: normalizedTags,
-  };
-}
-
 function getTagKey(tag: Pick<AlbaranTag, 'id' | 'name'>) {
   return `${clean(tag.id)}:${clean(tag.name).toLowerCase()}`;
+}
+
+type ReportLot = {
+  productName: string;
+  lotNumber: string;
+  deliveryDate: string;
+  createdAt: string;
+  albaranNumber: string;
+  attachments: { albaran: Attachment[] };
+  processNotes: string;
+};
+
+export function MonthlyLotReports({ products, lots }: { products: AlbaranProduct[]; lots?: ReportLot[] }) {
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey());
+  const monthlyDocuments = useMemo(() => {
+    const historical = products.flatMap((product) =>
+      product.tags.flatMap((tag) =>
+        tag.documents
+          .filter((document) => getMonthKey(document.createdAt) === selectedMonth)
+          .map((document) => ({
+            product,
+            tag,
+            document,
+            attachments: getDocumentAttachments(document),
+          })),
+      ),
+    );
+    if (!lots) return historical;
+    const linked = linkedDocuments(products);
+    const entries = historical.filter(({ document }) => !document.id.startsWith('doc-') || !document.traceLotKey || getDocumentAttachments(document).length);
+    // A row created solely to hold damages is not a new delivery.
+    const extra = lots.flatMap(lot => {
+      const key = masterLotKey(lot.productName, lot.lotNumber);
+      const docs = linked.get(key) || [];
+      if (docs.some(doc => !doc.id.startsWith('doc-') || !doc.traceLotKey || getDocumentAttachments(doc).length)) return [];
+      if (!lot.albaranNumber && !lot.attachments.albaran.length) return [];
+      const createdAt = lot.deliveryDate || lot.createdAt;
+      if (getMonthKey(createdAt) !== selectedMonth) return [];
+      const document: AlbaranDocument = {
+        id: key, createdAt, updatedAt: createdAt, createdBy: '', damageHistory: [],
+        title: ['Lote ' + lot.lotNumber, lot.albaranNumber].filter(Boolean).join(' · '),
+        note: lot.processNotes, attachments: lot.attachments.albaran,
+      };
+      return [{ product: { name: lot.productName }, tag: { name: 'Lote' }, document, attachments: document.attachments }];
+    });
+    return [...entries, ...extra];
+  }, [products, lots, selectedMonth]);
+
+  const monthlyDamages = useMemo(() => {
+    return products.flatMap((product) =>
+      product.tags.flatMap((tag) =>
+        tag.documents.flatMap((document) =>
+          getDocumentDamageHistory(document)
+            .filter((entry) => getMonthKey(entry.createdAt) === selectedMonth)
+            .map((entry) => ({
+              product,
+              tag,
+              document,
+              entry,
+            })),
+        ),
+      ),
+    );
+  }, [products, selectedMonth]);
+
+  const monthlyEntriesByTag = useMemo(() => {
+    const counts = new Map<string, number>();
+    monthlyDocuments.forEach(({ tag }) => {
+      const name = clean(tag.name) || 'Sin etiqueta';
+      counts.set(name, (counts.get(name) || 0) + 1);
+    });
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [monthlyDocuments]);
+
+  const downloadMonthlyEntriesPdf = () => {
+    const monthLabel = formatMonthKey(selectedMonth);
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.text('Lunaris · Informe de entradas desde Albaranes', 36, 36);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(`Periodo: ${monthLabel} · Total albaranes: ${monthlyDocuments.length}`, 36, 56);
+
+    autoTable(doc, {
+      startY: 76,
+      head: [['Fecha ingreso', 'Producto', 'Etiqueta / tipo', 'Albarán', 'Estado', 'Adjuntos', 'Notas']],
+      body: monthlyDocuments.length > 0
+        ? monthlyDocuments.map(({ product, tag, document, attachments }) => [
+            formatDateTime(document.createdAt),
+            safePdfText(product.name),
+            safePdfText(tag.name),
+            safePdfText(getDocumentTitle(document)),
+            getAlbaranStatus(document) === 'active' ? 'Activo' : getAlbaranStatus(document) === 'exhausted' ? 'Agotado' : 'Pendiente',
+            String(attachments.length),
+            safePdfText(document.note || '-'),
+          ])
+        : [['Sin albaranes en el periodo', '', '', '', '', '', '']],
+      margin: { left: 36, right: 36 },
+      styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 4, textColor: [15, 23, 42] },
+      headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [240, 253, 250] },
+    });
+
+    const finalY = (doc as any).lastAutoTable?.finalY || 76;
+    autoTable(doc, {
+      startY: finalY + 18,
+      head: [['Tipo / etiqueta', 'Albaranes']],
+      body: monthlyEntriesByTag.length > 0 ? monthlyEntriesByTag.map(([tag, count]) => [tag, String(count)]) : [['Sin datos', '0']],
+      margin: { left: 36, right: 36 },
+      tableWidth: 300,
+      styles: { font: 'helvetica', fontSize: 9, cellPadding: 4 },
+      headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+
+    doc.save(`informe-entradas-lunaris-${selectedMonth}.pdf`);
+  };
+
+  const downloadMonthlyEntriesExcel = () => {
+    openTableXlsx({
+      title: 'Lunaris · Informe de entradas desde Albaranes',
+      subtitle: `Periodo: ${formatMonthKey(selectedMonth)} · Total albaranes: ${monthlyDocuments.length}`,
+      fileName: `informe-entradas-lunaris-${selectedMonth}.xlsx`,
+      headers: ['Fecha ingreso', 'Producto', 'Etiqueta / tipo', 'Albarán', 'Estado', 'Adjuntos', 'Notas'],
+      rows: monthlyDocuments.map(({ product, tag, document, attachments }) => [
+        formatDateTime(document.createdAt),
+        product.name,
+        tag.name,
+        getDocumentTitle(document),
+        getAlbaranStatus(document) === 'active' ? 'Activo' : getAlbaranStatus(document) === 'exhausted' ? 'Agotado' : 'Pendiente',
+        attachments.length,
+        document.note || '',
+      ]),
+      summaryRows: [
+        ['Total albaranes', monthlyDocuments.length],
+        ...monthlyEntriesByTag.map(([tag, count]) => [`${tag}`, count] as [string, number]),
+      ],
+    });
+  };
+
+  const downloadMonthlyDamagesPdf = () => {
+    const monthLabel = formatMonthKey(selectedMonth);
+    const totalOrigin = monthlyDamages
+      .filter(({ entry }) => (entry.kind || 'origen') !== 'envio')
+      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
+    const totalShipping = monthlyDamages
+      .filter(({ entry }) => (entry.kind || 'origen') === 'envio')
+      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.text('Lunaris · Historial de dañados del mes', 36, 36);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(`Periodo: ${monthLabel} · Registros: ${monthlyDamages.length} · Origen: ${totalOrigin} · Envío: ${totalShipping}`, 36, 56);
+
+    autoTable(doc, {
+      startY: 76,
+      head: [['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Comentario', 'Adjuntos']],
+      body: monthlyDamages.length > 0
+        ? monthlyDamages.map(({ product, tag, document, entry }) => [
+            formatDateTime(entry.createdAt),
+            safePdfText(product.name),
+            safePdfText(tag.name),
+            safePdfText(getDocumentTitle(document)),
+            getDamageKindLabel(entry.kind || 'origen'),
+            String(entry.quantity || 0),
+            safePdfText(entry.comment || '-'),
+            String(entry.attachments?.length || 0),
+          ])
+        : [['Sin dañados en el periodo', '', '', '', '', '', '', '']],
+      margin: { left: 36, right: 36 },
+      styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 4, textColor: [15, 23, 42] },
+      headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [255, 251, 235] },
+    });
+    doc.save(`historial-danados-lunaris-${selectedMonth}.pdf`);
+  };
+
+  const downloadMonthlyDamagesExcel = () => {
+    const totalOrigin = monthlyDamages
+      .filter(({ entry }) => (entry.kind || 'origen') !== 'envio')
+      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
+    const totalShipping = monthlyDamages
+      .filter(({ entry }) => (entry.kind || 'origen') === 'envio')
+      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
+    openTableXlsx({
+      title: 'Lunaris · Historial de dañados del mes',
+      subtitle: `Periodo: ${formatMonthKey(selectedMonth)} · Registros: ${monthlyDamages.length}`,
+      fileName: `historial-danados-lunaris-${selectedMonth}.xlsx`,
+      headers: ['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Comentario', 'Adjuntos', 'Creado por'],
+      rows: monthlyDamages.map(({ product, tag, document, entry }) => [
+        formatDateTime(entry.createdAt),
+        product.name,
+        tag.name,
+        getDocumentTitle(document),
+        getDamageKindLabel(entry.kind || 'origen'),
+        Number(entry.quantity) || 0,
+        entry.comment || '',
+        entry.attachments?.length || 0,
+        entry.createdBy || '',
+      ]),
+      summaryRows: [
+        ['Origen', totalOrigin],
+        ['Envío', totalShipping],
+        ['Total dañados', totalOrigin + totalShipping],
+      ],
+    });
+  };
+
+  return (
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div>
+            <p className="text-xs font-black uppercase tracking-[0.18em] text-teal-700">Informes del mes</p>
+            <h2 className="mt-1 text-2xl font-black text-slate-950">Entradas y daños de todos los productos</h2>
+            <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-600">
+              Estos informes resumen los albaranes subidos y el historial de dañados del periodo seleccionado para adjuntarlos en Control Operativo.
+            </p>
+          </div>
+          <label className="block text-xs font-black uppercase tracking-wide text-slate-500">
+            Mes
+            <input
+              type="month"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value || getCurrentMonthKey())}
+              className="mt-1 h-10 rounded-xl border border-slate-200 bg-white px-3 text-sm font-black text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
+            />
+          </label>
+        </div>
+
+        <div className="mt-4 grid gap-3 md:grid-cols-4">
+          <div className="rounded-xl border border-teal-100 bg-teal-50 p-4">
+            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-teal-700">Albaranes del mes</p>
+            <p className="mt-1 text-3xl font-black text-teal-950">{monthlyDocuments.length}</p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Tipos/etiquetas</p>
+            <p className="mt-1 text-3xl font-black text-slate-950">{monthlyEntriesByTag.length}</p>
+          </div>
+          <div className="rounded-xl border border-amber-100 bg-amber-50 p-4">
+            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-amber-700">Registros dañados</p>
+            <p className="mt-1 text-3xl font-black text-amber-950">{monthlyDamages.length}</p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Periodo</p>
+            <p className="mt-2 text-lg font-black capitalize text-slate-950">{formatMonthKey(selectedMonth)}</p>
+          </div>
+        </div>
+
+        <div className="mt-4 grid gap-3 xl:grid-cols-2">
+          <div className="rounded-xl border border-teal-100 bg-white p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-base font-black text-slate-950">Informe de entradas desde Lunaris</h3>
+                <p className="text-xs font-semibold text-slate-500">Resumen mensual de albaranes subidos por producto/tipo.</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={downloadMonthlyEntriesExcel}
+                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-black text-emerald-800 hover:bg-emerald-50"
+                >
+                  <FileSpreadsheet size={14} />
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadMonthlyEntriesPdf}
+                  className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-white px-3 py-2 text-xs font-black text-teal-800 hover:bg-teal-50"
+                >
+                  <Download size={14} />
+                  PDF
+                </button>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {monthlyEntriesByTag.length === 0 ? (
+                <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-bold text-slate-500">Sin entradas en este mes</span>
+              ) : monthlyEntriesByTag.slice(0, 8).map(([tag, count]) => (
+                <span key={tag} className="rounded-full bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800">
+                  {tag}: {count}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-amber-100 bg-white p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-base font-black text-slate-950">Historial de dañados del mes</h3>
+                <p className="text-xs font-semibold text-slate-500">Informe mensual de incidencias por albarán, lote/tipo y origen/envío.</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={downloadMonthlyDamagesExcel}
+                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-black text-emerald-800 hover:bg-emerald-50"
+                >
+                  <FileSpreadsheet size={14} />
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadMonthlyDamagesPdf}
+                  className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs font-black text-amber-800 hover:bg-amber-50"
+                >
+                  <Download size={14} />
+                  PDF
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+  );
 }
 
 export default function AlbaranesPage() {
@@ -359,24 +489,7 @@ export default function AlbaranesPage() {
   const allowedUsers = conteoFolder?.users || [];
   const canAccess = !!currentUser && allowedUsers.includes(currentUser.id);
 
-  const [state, setState, loading] = useSharedJsonState<AlbaranesState>(
-    ALBARANES_STATE_KEY,
-    emptyState,
-    {
-      userId: currentUser?.id,
-      initializeIfMissing: false,
-      pollIntervalMs: 2000,
-      protectFromEmptyOverwrite: true,
-      preferRemoteSnapshot: true,
-      mergeBeforePersist: true,
-      mergeIncomingWithLocal: false,
-    },
-  );
-
-  const products = useMemo(
-    () => (Array.isArray(state?.products) ? state.products.map((product: any) => normalizeProduct(product)) : []),
-    [state],
-  );
+  const { products, loading, updateState, save } = useAlbaranes(currentUser?.id);
   const [productName, setProductName] = useState('');
   const [query, setQuery] = useState('');
   const [selectedProductId, setSelectedProductId] = useState<string>('');
@@ -401,7 +514,7 @@ export default function AlbaranesPage() {
   const [damageComment, setDamageComment] = useState('');
   const [damageFiles, setDamageFiles] = useState<Attachment[]>([]);
   const [damageKind, setDamageKind] = useState<AlbaranDamageKind>('origen');
-  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey());
+
 
   const selectedProduct = useMemo(
     () => products.find((product) => product.id === selectedProductId) || null,
@@ -479,58 +592,6 @@ export default function AlbaranesPage() {
       totalDamages,
     };
   }, [products]);
-
-  const monthlyDocuments = useMemo(() => {
-    return products.flatMap((product) =>
-      product.tags.flatMap((tag) =>
-        tag.documents
-          .filter((document) => getMonthKey(document.createdAt) === selectedMonth)
-          .map((document) => ({
-            product,
-            tag,
-            document,
-            attachments: getDocumentAttachments(document),
-          })),
-      ),
-    );
-  }, [products, selectedMonth]);
-
-  const monthlyDamages = useMemo(() => {
-    return products.flatMap((product) =>
-      product.tags.flatMap((tag) =>
-        tag.documents.flatMap((document) =>
-          getDocumentDamageHistory(document)
-            .filter((entry) => getMonthKey(entry.createdAt) === selectedMonth)
-            .map((entry) => ({
-              product,
-              tag,
-              document,
-              entry,
-            })),
-        ),
-      ),
-    );
-  }, [products, selectedMonth]);
-
-  const monthlyEntriesByTag = useMemo(() => {
-    const counts = new Map<string, number>();
-    monthlyDocuments.forEach(({ tag }) => {
-      const name = clean(tag.name) || 'Sin etiqueta';
-      counts.set(name, (counts.get(name) || 0) + 1);
-    });
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [monthlyDocuments]);
-
-  const updateState = (updater: (prev: AlbaranesState) => AlbaranesState) => {
-    setState((prev) => {
-      const current = Array.isArray((prev as any)?.products)
-        ? { products: (prev as any).products.map((product: any) => normalizeProduct(product)) }
-        : emptyState;
-      return updater({
-        products: Array.isArray(current.products) ? current.products : [],
-      });
-    });
-  };
 
   const updateProduct = (productId: string, updater: (product: AlbaranProduct) => AlbaranProduct) => {
     updateState((prev) => ({
@@ -1033,7 +1094,7 @@ export default function AlbaranesPage() {
       doc.setFontSize(11);
       doc.text(`${label} (${rows.length})`, marginX, sectionStart);
       autoTable(doc, {
-        head: [['Fecha', 'Cantidad', 'Comentario', 'Adjuntos', 'Creado por']],
+        head: [['Fecha', 'Viales', 'Comentario', 'Adjuntos', 'Creado por']],
         body: rows.length > 0
           ? [
               ...rows.map((entry) => [
@@ -1106,7 +1167,7 @@ export default function AlbaranesPage() {
       title: 'Lunaris · Albaranes',
       subtitle: `${safePdfText(title)} · Generado: ${new Date().toLocaleString('es-ES')}`,
       fileName,
-      headers: ['Tipo', 'Fecha', 'Cantidad', 'Comentario', 'Adjuntos', 'Creado por'],
+      headers: ['Tipo', 'Fecha', 'Viales', 'Comentario', 'Adjuntos', 'Creado por'],
       rows: entries.map((entry) => [
         getDamageKindLabel(entry.kind || 'origen'),
         formatDateTime(entry.createdAt),
@@ -1120,142 +1181,6 @@ export default function AlbaranesPage() {
         ['Envío', totalShipping],
         ['Total general viales', totalGeneralVials],
         ...(boxFactor > 1 ? [['Total general cajas', totalGeneralBoxes] as [string, number]] : []),
-      ],
-    });
-  };
-
-  const downloadMonthlyEntriesPdf = () => {
-    const monthLabel = formatMonthKey(selectedMonth);
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(16);
-    doc.text('Lunaris · Informe de entradas desde Albaranes', 36, 36);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.text(`Periodo: ${monthLabel} · Total albaranes: ${monthlyDocuments.length}`, 36, 56);
-
-    autoTable(doc, {
-      startY: 76,
-      head: [['Fecha ingreso', 'Producto', 'Etiqueta / tipo', 'Albarán', 'Estado', 'Adjuntos', 'Notas']],
-      body: monthlyDocuments.length > 0
-        ? monthlyDocuments.map(({ product, tag, document, attachments }) => [
-            formatDateTime(document.createdAt),
-            safePdfText(product.name),
-            safePdfText(tag.name),
-            safePdfText(getDocumentTitle(document)),
-            getAlbaranStatus(document) === 'active' ? 'Activo' : getAlbaranStatus(document) === 'exhausted' ? 'Agotado' : 'Pendiente',
-            String(attachments.length),
-            safePdfText(document.note || '-'),
-          ])
-        : [['Sin albaranes en el periodo', '', '', '', '', '', '']],
-      margin: { left: 36, right: 36 },
-      styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 4, textColor: [15, 23, 42] },
-      headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
-      alternateRowStyles: { fillColor: [240, 253, 250] },
-    });
-
-    const finalY = (doc as any).lastAutoTable?.finalY || 76;
-    autoTable(doc, {
-      startY: finalY + 18,
-      head: [['Tipo / etiqueta', 'Albaranes']],
-      body: monthlyEntriesByTag.length > 0 ? monthlyEntriesByTag.map(([tag, count]) => [tag, String(count)]) : [['Sin datos', '0']],
-      margin: { left: 36, right: 36 },
-      tableWidth: 300,
-      styles: { font: 'helvetica', fontSize: 9, cellPadding: 4 },
-      headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
-    });
-
-    doc.save(`informe-entradas-lunaris-${selectedMonth}.pdf`);
-  };
-
-  const downloadMonthlyEntriesExcel = () => {
-    openTableXlsx({
-      title: 'Lunaris · Informe de entradas desde Albaranes',
-      subtitle: `Periodo: ${formatMonthKey(selectedMonth)} · Total albaranes: ${monthlyDocuments.length}`,
-      fileName: `informe-entradas-lunaris-${selectedMonth}.xlsx`,
-      headers: ['Fecha ingreso', 'Producto', 'Etiqueta / tipo', 'Albarán', 'Estado', 'Adjuntos', 'Notas'],
-      rows: monthlyDocuments.map(({ product, tag, document, attachments }) => [
-        formatDateTime(document.createdAt),
-        product.name,
-        tag.name,
-        getDocumentTitle(document),
-        getAlbaranStatus(document) === 'active' ? 'Activo' : getAlbaranStatus(document) === 'exhausted' ? 'Agotado' : 'Pendiente',
-        attachments.length,
-        document.note || '',
-      ]),
-      summaryRows: [
-        ['Total albaranes', monthlyDocuments.length],
-        ...monthlyEntriesByTag.map(([tag, count]) => [`${tag}`, count] as [string, number]),
-      ],
-    });
-  };
-
-  const downloadMonthlyDamagesPdf = () => {
-    const monthLabel = formatMonthKey(selectedMonth);
-    const totalOrigin = monthlyDamages
-      .filter(({ entry }) => (entry.kind || 'origen') !== 'envio')
-      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
-    const totalShipping = monthlyDamages
-      .filter(({ entry }) => (entry.kind || 'origen') === 'envio')
-      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(16);
-    doc.text('Lunaris · Historial de dañados del mes', 36, 36);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.text(`Periodo: ${monthLabel} · Registros: ${monthlyDamages.length} · Origen: ${totalOrigin} · Envío: ${totalShipping}`, 36, 56);
-
-    autoTable(doc, {
-      startY: 76,
-      head: [['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Cantidad', 'Comentario', 'Adjuntos']],
-      body: monthlyDamages.length > 0
-        ? monthlyDamages.map(({ product, tag, document, entry }) => [
-            formatDateTime(entry.createdAt),
-            safePdfText(product.name),
-            safePdfText(tag.name),
-            safePdfText(getDocumentTitle(document)),
-            getDamageKindLabel(entry.kind || 'origen'),
-            String(entry.quantity || 0),
-            safePdfText(entry.comment || '-'),
-            String(entry.attachments?.length || 0),
-          ])
-        : [['Sin dañados en el periodo', '', '', '', '', '', '', '']],
-      margin: { left: 36, right: 36 },
-      styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 4, textColor: [15, 23, 42] },
-      headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: 'bold' },
-      alternateRowStyles: { fillColor: [255, 251, 235] },
-    });
-    doc.save(`historial-danados-lunaris-${selectedMonth}.pdf`);
-  };
-
-  const downloadMonthlyDamagesExcel = () => {
-    const totalOrigin = monthlyDamages
-      .filter(({ entry }) => (entry.kind || 'origen') !== 'envio')
-      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
-    const totalShipping = monthlyDamages
-      .filter(({ entry }) => (entry.kind || 'origen') === 'envio')
-      .reduce((acc, { entry }) => acc + (Number(entry.quantity) || 0), 0);
-    openTableXlsx({
-      title: 'Lunaris · Historial de dañados del mes',
-      subtitle: `Periodo: ${formatMonthKey(selectedMonth)} · Registros: ${monthlyDamages.length}`,
-      fileName: `historial-danados-lunaris-${selectedMonth}.xlsx`,
-      headers: ['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Cantidad', 'Comentario', 'Adjuntos', 'Creado por'],
-      rows: monthlyDamages.map(({ product, tag, document, entry }) => [
-        formatDateTime(entry.createdAt),
-        product.name,
-        tag.name,
-        getDocumentTitle(document),
-        getDamageKindLabel(entry.kind || 'origen'),
-        Number(entry.quantity) || 0,
-        entry.comment || '',
-        entry.attachments?.length || 0,
-        entry.createdBy || '',
-      ]),
-      summaryRows: [
-        ['Origen', totalOrigin],
-        ['Envío', totalShipping],
-        ['Total dañados', totalOrigin + totalShipping],
       ],
     });
   };
@@ -1280,6 +1205,7 @@ export default function AlbaranesPage() {
 
   return (
     <div className="max-w-7xl mx-auto space-y-6 pb-10">
+      {(save.status !== 'idle' || save.syncError) && <SharedSaveStatus persistence={save} />}
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
@@ -1318,110 +1244,7 @@ export default function AlbaranesPage() {
         </div>
       </section>
 
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div>
-            <p className="text-xs font-black uppercase tracking-[0.18em] text-teal-700">Informes del mes</p>
-            <h2 className="mt-1 text-2xl font-black text-slate-950">Entradas Lunaris y dañados</h2>
-            <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-600">
-              Estos informes resumen los albaranes subidos y el historial de dañados del periodo seleccionado para adjuntarlos en Control Operativo.
-            </p>
-          </div>
-          <label className="block text-xs font-black uppercase tracking-wide text-slate-500">
-            Mes
-            <input
-              type="month"
-              value={selectedMonth}
-              onChange={(e) => setSelectedMonth(e.target.value || getCurrentMonthKey())}
-              className="mt-1 h-10 rounded-xl border border-slate-200 bg-white px-3 text-sm font-black text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
-            />
-          </label>
-        </div>
-
-        <div className="mt-4 grid gap-3 md:grid-cols-4">
-          <div className="rounded-xl border border-teal-100 bg-teal-50 p-4">
-            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-teal-700">Albaranes del mes</p>
-            <p className="mt-1 text-3xl font-black text-teal-950">{monthlyDocuments.length}</p>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Tipos/etiquetas</p>
-            <p className="mt-1 text-3xl font-black text-slate-950">{monthlyEntriesByTag.length}</p>
-          </div>
-          <div className="rounded-xl border border-amber-100 bg-amber-50 p-4">
-            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-amber-700">Registros dañados</p>
-            <p className="mt-1 text-3xl font-black text-amber-950">{monthlyDamages.length}</p>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <p className="text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Periodo</p>
-            <p className="mt-2 text-lg font-black capitalize text-slate-950">{formatMonthKey(selectedMonth)}</p>
-          </div>
-        </div>
-
-        <div className="mt-4 grid gap-3 xl:grid-cols-2">
-          <div className="rounded-xl border border-teal-100 bg-white p-4">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h3 className="text-base font-black text-slate-950">Informe de entradas desde Lunaris</h3>
-                <p className="text-xs font-semibold text-slate-500">Resumen mensual de albaranes subidos por producto/tipo.</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={downloadMonthlyEntriesExcel}
-                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-black text-emerald-800 hover:bg-emerald-50"
-                >
-                  <FileSpreadsheet size={14} />
-                  Excel
-                </button>
-                <button
-                  type="button"
-                  onClick={downloadMonthlyEntriesPdf}
-                  className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-white px-3 py-2 text-xs font-black text-teal-800 hover:bg-teal-50"
-                >
-                  <Download size={14} />
-                  PDF
-                </button>
-              </div>
-            </div>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {monthlyEntriesByTag.length === 0 ? (
-                <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-bold text-slate-500">Sin entradas en este mes</span>
-              ) : monthlyEntriesByTag.slice(0, 8).map(([tag, count]) => (
-                <span key={tag} className="rounded-full bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800">
-                  {tag}: {count}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-amber-100 bg-white p-4">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h3 className="text-base font-black text-slate-950">Historial de dañados del mes</h3>
-                <p className="text-xs font-semibold text-slate-500">Informe mensual de incidencias por albarán, lote/tipo y origen/envío.</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={downloadMonthlyDamagesExcel}
-                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-black text-emerald-800 hover:bg-emerald-50"
-                >
-                  <FileSpreadsheet size={14} />
-                  Excel
-                </button>
-                <button
-                  type="button"
-                  onClick={downloadMonthlyDamagesPdf}
-                  className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs font-black text-amber-800 hover:bg-amber-50"
-                >
-                  <Download size={14} />
-                  PDF
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
+      <MonthlyLotReports products={products} />
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2180,7 +2003,7 @@ export default function AlbaranesPage() {
             <div className="mt-4 space-y-4">
               <div className="grid gap-3 sm:grid-cols-3">
                 <label className="block text-xs font-black uppercase tracking-wide text-amber-700">
-                  Cantidad
+                  Cantidad de viales
                   <input
                     type="number"
                     min="1"

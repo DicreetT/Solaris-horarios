@@ -353,7 +353,7 @@ const roleHomes: RoleHome[] = [
           { label: 'Lote SV-2026-08', status: '3 dañadas', tone: 'red' },
           { label: 'Lote DP-2026-07', status: '1 dañada', tone: 'red' },
         ],
-        path: '/albaranes',
+        path: '/dossier-trazabilidad',
       },
       {
         title: 'Evento diario inventario',

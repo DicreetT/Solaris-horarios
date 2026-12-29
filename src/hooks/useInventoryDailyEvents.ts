@@ -1,3 +1,4 @@
+import { buildTablesFromArchive, type BillingArchiveEntry } from '../utils/inventoryDeliveries';
 import { useMemo } from 'react';
 import { supabase } from '../lib/supabase';
 import { mergeInventoryDailyStates, stampInventoryDailyChanges } from '../utils/inventoryDailyMerge';
@@ -141,26 +142,6 @@ export type InventoryStockControlSnapshot = {
     producto?: string;
     lote?: string;
     stockCanet?: number;
-  }>;
-};
-
-type BillingArchiveEntry = {
-  dateKey?: string;
-  orders?: Array<{
-    id?: string;
-    status?: string;
-    movementType?: string;
-    customerName?: string;
-    invoiceNumber?: string;
-    sourceWarehouse?: string;
-    transferOrigin?: string;
-    transferDestination?: string;
-    lines?: Array<{
-      productCode?: string;
-      productRaw?: string;
-      lote?: string;
-      quantity?: number | string;
-    }>;
   }>;
 };
 
@@ -463,49 +444,6 @@ const buildSnapshotStockRows = (rows: InventoryDailyManualStockRow[]): Inventory
   })
 );
 
-const buildTablesFromArchive = (dateKey: string, archives: BillingArchiveEntry[] | null | undefined) => {
-  const day = (Array.isArray(archives) ? archives : []).find((entry) => clean(entry.dateKey) === dateKey);
-  const orders = Array.isArray(day?.orders) ? day.orders : [];
-  const dispatched = orders.filter((order) => clean(order.status).toUpperCase() === 'DESPACHADO');
-  const shipments: InventoryDailySimpleRow[] = [];
-  const transfers: InventoryDailySimpleRow[] = [];
-  const clientsByName = new Map<string, InventoryDailyClientRow>();
-
-  dispatched.forEach((order, orderIndex) => {
-    const customer = clean(order.customerName) || 'Cliente sin nombre';
-    const products: string[] = [];
-    (Array.isArray(order.lines) ? order.lines : []).forEach((line, lineIndex) => {
-      const row: InventoryDailySimpleRow = {
-        id: `${clean(order.id) || orderIndex}_${lineIndex}_${clean(line.productCode)}`,
-        producto: clean(line.productCode) || clean(line.productRaw),
-        lote: clean(line.lote),
-        cantidad: clean(line.quantity),
-        cliente: customer,
-        origen: clean(order.sourceWarehouse || order.transferOrigin),
-        destino: clean(order.transferDestination),
-        observation: clean(order.invoiceNumber),
-      };
-      products.push([row.producto, row.lote].filter(Boolean).join(' · '));
-      if (clean(order.movementType).toLowerCase() === 'traspaso') transfers.push(row);
-      else shipments.push(row);
-    });
-    const prev = clientsByName.get(customer);
-    clientsByName.set(customer, {
-      id: prev?.id || `client_${orderIndex}_${customer}`,
-      cliente: customer,
-      pedidos: String((Number(prev?.pedidos) || 0) + 1),
-      productos: [...(prev?.productos ? prev.productos.split(', ') : []), ...products].filter(Boolean).slice(0, 12).join(', '),
-      observation: clean(order.invoiceNumber),
-    });
-  });
-
-  return {
-    shipments,
-    transfers,
-    clients: Array.from(clientsByName.values()),
-  };
-};
-
 const buildAssembliesFromMovements = (
   dateKey: string,
   movements: InventoryMovementRow[] | null | undefined,
@@ -646,10 +584,10 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     null,
     { userId: currentUserId, initializeIfMissing: false, pollIntervalMs: 5000 },
   );
-  const [dispatchArchive, , archiveLoading] = useSharedJsonState<BillingArchiveEntry[]>(
+  const [dispatchArchive, , archiveLoading, archiveSync] = useSharedJsonState<BillingArchiveEntry[]>(
     FACTURACION_ARCHIVE_KEY,
     [],
-    { userId: currentUserId, initializeIfMissing: false, pollIntervalMs: 8000, protectFromEmptyOverwrite: true },
+    { userId: currentUserId, initializeIfMissing: false, pollIntervalMs: 8000, preferRemoteSnapshot: true, mergeIncomingWithLocal: false },
   );
   const [canetMovements, , , canetSync] = useInventoryMovementsDB('canet');
   const [huarteMovements, , , huarteSync] = useInventoryMovementsDB('huarte');
@@ -660,16 +598,25 @@ export function useInventoryDailyEvents(currentUserId?: string) {
 
   const normalized = useMemo(() => normalizeInventoryDailyState(state), [state]);
 
-  const upsertReport = (dateKey: string, updater: (current: InventoryDailyReport | null) => InventoryDailyReport) => {
-    setState((prev) => {
+  const upsertReport = (
+    dateKey: string,
+    updater: (current: InventoryDailyReport | null) => InventoryDailyReport,
+    dispatchRows: InventoryDailySimpleRow[] = [],
+  ) => {
+    setRawState((prev) => {
       const base = normalizeInventoryDailyState(prev);
-      const current = base.reports.find((report) => report.dateKey === dateKey) || null;
+      const current = base.reports.find(report => report.dateKey === dateKey) || null;
+      // A late dispatch may be visible to two editors before either has saved it.
+      // Compare both edits against its original values, not an absent row. This
+      // stamps only the changed cells, including when someone refreshes the control.
+      if (current && dispatchRows.length) {
+        current.manualTables.shipments = mergeSimpleRows(dispatchRows, current.manualTables.shipments);
+      }
       const next = updater(current);
-      return {
-        deletedReportIds: base.deletedReportIds || [],
-        deletedEventIds: base.deletedEventIds || [],
-        reports: [next, ...base.reports.filter((report) => report.dateKey !== dateKey)],
-      };
+      return stampInventoryDailyChanges(dispatchRows.length ? base : prev, {
+        ...base,
+        reports: [next, ...base.reports.filter(report => report.dateKey !== dateKey)],
+      });
     });
   };
 
@@ -692,10 +639,10 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     const sourceRows = buildStockRowsFromSnapshot(snapshot);
     const sameDayStock = Number.isFinite(stockDate.getTime()) && toDateKey(stockDate) === dateKey
       && sourceRows.length > 0;
+    const archiveTables = buildTablesFromArchive(dateKey, archive);
     upsertReport(dateKey, (current) => {
       if (current?.id !== reportId) throw new Error('El control ha cambiado mientras se actualizaba.');
       const base = current;
-      const archiveTables = buildTablesFromArchive(dateKey, archive);
       const assemblies = buildAssembliesFromMovements(dateKey, movements);
       // Another day's stock must not replace this day's counts or re-add old lots.
       const stock = sameDayStock
@@ -723,7 +670,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
         updatedAt: nowIso(),
         updatedBy: currentUserId || '',
       };
-    });
+    }, archiveTables.shipments);
     return { sameDayStock };
   };
 
@@ -798,6 +745,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     dateKey: string,
     table: keyof NonNullable<InventoryDailyReport['manualTables']>,
     updater: (rows: T[]) => T[],
+    dispatchRow?: InventoryDailySimpleRow,
   ) => {
     upsertReport(dateKey, (current) => {
       const base = current || buildReport(dateKey, inventorySnapshot, dispatchArchive, inventoryMovements, currentUserId);
@@ -818,7 +766,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
         updatedAt: nowIso(),
         updatedBy: currentUserId || '',
       };
-    });
+    }, table === 'shipments' && dispatchRow ? [dispatchRow] : []);
   };
 
   const restoreReport = (report: InventoryDailyReport) => {
@@ -840,6 +788,7 @@ export function useInventoryDailyEvents(currentUserId?: string) {
     inventorySnapshot,
     dispatchArchive,
     archiveLoading,
+    archiveSync,
     createEventForDate,
     createFreshEventForDate,
     deleteEventForDate,

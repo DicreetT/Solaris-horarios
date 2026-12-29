@@ -1,3 +1,4 @@
+import { useSearchParams } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -9,7 +10,6 @@ import {
   Download,
   Edit2,
   FileText,
-  FolderTree,
   Link as LinkIcon,
   Package,
   Plus,
@@ -28,6 +28,11 @@ import { useSharedJsonState } from '../hooks/useSharedJsonState';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { mergeInventoryFields, stampInventoryFields } from '../utils/inventoryDailyMerge';
 import { emitSuccessFeedback } from '../utils/uiFeedback';
+import { MonthlyLotReports } from './AlbaranesPage';
+import { TraceabilityLotControl } from '../components/TraceabilityLotControl';
+import { useAlbaranes } from '../hooks/useAlbaranes';
+import { useTraceabilityStock } from '../hooks/useTraceabilityStock';
+import { boxFactor, canetLots, finishedBoxes, isArchived, linkedDocuments, lotFromTitle, masterDate, masterLotKey, productKey, vialCount } from '../utils/traceability';
 import canetSeed from '../data/inventory_seed.json';
 
 type GenericRow = Record<string, any>;
@@ -217,44 +222,8 @@ const PRODUCT_LABELS_BY_CODE: Record<string, string> = {
   KL: 'Khala',
 };
 
-const PRODUCT_ALIASES: Record<string, string> = {
-  SOLARVITAL: 'SV',
-  SOLAR: 'SV',
-  ENTEROVITAL: 'ENT',
-  ENTERO: 'ENT',
-  AVIROVITAL: 'AV',
-  AVIRO: 'AV',
-  REGENERIUM: 'RG',
-  REGEN: 'RG',
-  ISOTONICO: 'ISO',
-  ISOTÓNICO: 'ISO',
-  KHLA: 'KL',
-  KHALA: 'KL',
-  CALA: 'KL',
-};
-
 function clean(value: unknown) {
   return String(value ?? '').trim();
-}
-
-function productKey(value: unknown) {
-  const key = clean(value).toUpperCase().replace(/\s+/g, '');
-  return PRODUCT_ALIASES[key] || key;
-}
-
-function toNumber(value: unknown) {
-  const raw = String(value ?? '').trim();
-  if (!raw) return 0;
-  const compact = raw.replace(/\s/g, '');
-  const hasComma = compact.includes(',');
-  const hasDot = compact.includes('.');
-  const normalized = hasComma && hasDot
-    ? compact.replace(/\./g, '').replace(',', '.')
-    : hasDot && /^\d{1,3}(?:\.\d{3})+$/.test(compact)
-      ? compact.replace(/\./g, '')
-      : compact.replace(',', '.');
-  const parsed = Number(normalized.replace(/[^\d.-]/g, ''));
-  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function rowTimestampMs(row: GenericRow) {
@@ -273,12 +242,14 @@ function rowTimestampMs(row: GenericRow) {
   return 0;
 }
 
-function normalizeLotCompareToken(value: unknown) {
-  return clean(value).toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0');
-}
-
-function masterLotKey(producto: unknown, lote: unknown) {
-  return `${productKey(producto)}|${normalizeLotCompareToken(lote)}`;
+function mergeLotActions(remote: GenericRow[], local: GenericRow[]) {
+  const rows = new Map<string, GenericRow>();
+  for (const row of [...remote, ...local]) {
+    const current = rows.get(row.id);
+    const time = (item: GenericRow) => Math.max(rowTimestampMs(item), Date.parse(item.archivedAt) || 0, Date.parse(item.restoredAt) || 0);
+    if (!current || time(row) >= time(current)) rows.set(row.id, row);
+  }
+  return [...rows.values()];
 }
 
 function mergeCanetLotRows(base: GenericRow, incoming: GenericRow) {
@@ -295,6 +266,15 @@ function mergeCanetLotRows(base: GenericRow, incoming: GenericRow) {
   keepRichField('semaforo_caducidad');
   keepRichField('notas');
   keepRichField('viales_recibidos');
+  // Editing notes from an older tab must not reactivate an exhausted lot.
+  for (const [field, stamp] of [['estado', 'estado_actualizado_at'], ['ensamblaje_finalizado', 'ensamblaje_finalizado_at']]) {
+    const baseTime = Date.parse(base[stamp]) || 0;
+    const incomingTime = Date.parse(incoming[stamp]) || 0;
+    if (baseTime === incomingTime) continue;
+    const action = baseTime > incomingTime ? base : incoming;
+    merged[field] = action[field];
+    merged[stamp] = action[stamp];
+  }
   keepRichField('estado');
   keepRichField('ensamblaje_finalizado');
   return merged;
@@ -307,10 +287,11 @@ function mergeCanetLotesForDossier(remotePayload: any, localPayload: any) {
   const order: string[] = [];
   const upsert = (row: GenericRow) => {
     if (!row || typeof row !== 'object') return;
-    const producto = productKey(row.producto);
+    const producto = clean(row.producto);
     const lote = clean(row.lote);
     if (!producto || !lote) return;
-    const key = masterLotKey(producto, lote);
+    // Aliases are unified for display only. Preserve historical rows in the source.
+    const key = JSON.stringify([producto, lote]);
     if (!order.includes(key)) order.push(key);
     const normalized = { ...row, producto, lote };
     const previous = byKey.get(key);
@@ -545,6 +526,7 @@ function safePdfText(value: unknown) {
 
 export default function TraceabilityDossierPage() {
   const { currentUser } = useAuth();
+  const [params, setParams] = useSearchParams();
   const [state, updateDossier, loading, dossierSave] = useSharedJsonState<TraceabilityState>(
     TRACEABILITY_STATE_KEY,
     EMPTY_STATE,
@@ -559,12 +541,12 @@ export default function TraceabilityDossierPage() {
       mergeStrategy: mergeInventoryFields,
     },
   );
-  const [canetProductos] = useSharedJsonState<GenericRow[]>(
+  const [canetProductos, , productsLoading, productsRead] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_productos_v1',
     (canetSeed as any).productos as GenericRow[],
     {
       userId: currentUser?.id,
-      initializeIfMissing: true,
+      initializeIfMissing: false,
       protectFromEmptyOverwrite: true,
       mergeBeforePersist: true,
       preferRemoteSnapshot: true,
@@ -584,12 +566,49 @@ export default function TraceabilityDossierPage() {
     },
   );
 
+  const sharedOptions = {
+    userId: currentUser?.id, initializeIfMissing: false, preferRemoteSnapshot: true,
+    optimisticConcurrency: true, protectFromEmptyOverwrite: true, mergeIncomingWithLocal: false,
+    mergeStrategy: mergeLotActions,
+  };
+  const [archives, setArchives, loadingArchives, archiveSave] = useSharedJsonState<GenericRow[]>('inventory_canet_lot_archives_v1', [], sharedOptions);
+  const [closures, setClosures, loadingClosures, closureSave] = useSharedJsonState<GenericRow[]>('inventory_canet_lot_finalizations_v1', [], sharedOptions);
+  const [deleted, , loadingDeleted, deletedSave] = useSharedJsonState<string[]>('inventory_canet_deleted_lot_keys_v1', [], {
+    userId: currentUser?.id, initializeIfMissing: false, preferRemoteSnapshot: true, mergeIncomingWithLocal: false,
+  });
+  const albaranes = useAlbaranes(currentUser?.id);
+  const documents = useMemo(() => linkedDocuments(albaranes.products), [albaranes.products]);
+  const [showArchived, setShowArchived] = useState(false);
+  const actor = currentUser?.name || currentUser?.email || 'Lunaris';
+  const unavailable = productsLoading || loading || canetLotesLoading || loadingArchives || loadingClosures || loadingDeleted || albaranes.loading
+    || !![productsRead, dossierSave, canetSave, closureSave, archiveSave, deletedSave, albaranes.save].some(save => save.syncError);
+  const keyOf = (lot: FinalLot) => masterLotKey(lot.productName, lot.lotNumber);
+  const master = useMemo(() => canetLots(canetLotes, state.lots || [], deleted), [canetLotes, state, deleted]);
+  const stock = useTraceabilityStock(currentUser?.id, master, archives);
+  const imported = useMemo(() => {
+    const existing = new Set((state.lots || []).map(keyOf));
+    const extra = Array.from(master).filter(([id]) => !existing.has(id)).map(([id, row]) => ({
+      id: 'canet_' + id.replace('|', '_'), productName: PRODUCT_LABELS_BY_CODE[row.producto] || row.producto, lotNumber: row.lote,
+      deliveryDate: masterDate(row.fecha_alta), expiryDate: masterDate(row.fecha_caducidad),
+      quantity: row.viales_recibidos, deliveryNoteQuantity: row.viales_recibidos, processNotes: row.notas,
+      createdAt: row.lastChangedAt || new Date(0).toISOString(), updatedAt: row.lastChangedAt || new Date(0).toISOString(),
+    }));
+    return normalizeState({ suppliers: [], lots: extra }).lots;
+  }, [master, state]);
   const setState = (edit: (previous: TraceabilityState) => TraceabilityState) => {
     updateDossier((previous) => {
       // Unversioned dossiers share one baseline, even if two users open them
       // before either has saved. Only the edited fields get a new timestamp.
       const base = { _fieldVersionBase: new Date(0).toISOString(), ...previous };
-      return stampInventoryFields(base, edit(previous));
+      // Include Canet rows while editing, but only persist rows the user actually touched.
+      const existing = new Set(previous.lots.map(keyOf));
+      const extra = imported.filter(lot => !existing.has(keyOf(lot)));
+      const projected = { ...base, lots: [...previous.lots, ...extra] };
+      const next = edit(projected);
+      const unchanged = new Map(extra.map(lot => [lot.id, JSON.stringify(lot)]));
+      next.lots = next.lots.filter(lot => unchanged.get(lot.id) !== JSON.stringify(lot));
+      const materialized = new Set(next.lots.map(lot => lot.id));
+      return stampInventoryFields({ ...base, lots: projected.lots.filter(lot => materialized.has(lot.id) || !unchanged.has(lot.id)) }, next);
     });
   };
 
@@ -648,7 +667,6 @@ export default function TraceabilityDossierPage() {
   const [editingLotId, setEditingLotId] = useState('');
   const [lotEditContext, setLotEditContext] = useState<{ supplierId: string; productId: string } | null>(null);
   const [lotEditDraft, setLotEditDraft] = useState(emptySupplierLotDraft());
-  const [guidedLotEditDraft, setGuidedLotEditDraft] = useState(emptyLotFormDraft());
   const [editingLotProviderEntryId, setEditingLotProviderEntryId] = useState('');
   const [lotProviderEditDraft, setLotProviderEditDraft] = useState(emptyGuidedLotProviderDraft());
   const [selectedProductKey, setSelectedProductKey] = useState('');
@@ -659,7 +677,9 @@ export default function TraceabilityDossierPage() {
   const [lotProviderDrafts, setLotProviderDrafts] = useState<GuidedLotProviderDraft[]>([emptyGuidedLotProviderDraft()]);
 
   const suppliers = normalized.suppliers;
-  const lots = normalized.lots;
+  const allLots = [...normalized.lots, ...imported].filter(lot => !deleted.includes(keyOf(lot)));
+  const archiveFor = (lot: FinalLot) => archives.find(entry => entry.id === keyOf(lot));
+  const lots = allLots.filter(lot => showArchived || !isArchived(archiveFor(lot)));
   const productCards = useMemo(() => {
     const map = new Map<string, {
       key: string;
@@ -681,7 +701,7 @@ export default function TraceabilityDossierPage() {
         key,
         label: PRODUCT_LABELS_BY_CODE[key] || clean(row.nombre || row.producto),
         mode: clean(row.modo_stock || row.tipo_producto || 'DIRECTO').toUpperCase() || 'DIRECTO',
-        vialsPerBox: toNumber(row.viales_por_caja),
+        vialsPerBox: boxFactor(key, row.viales_por_caja),
         active: clean(row.activo_si_no).toUpperCase() !== 'NO',
         color: clean(row.color_hex_opcional),
       });
@@ -691,6 +711,21 @@ export default function TraceabilityDossierPage() {
   }, [canetProductos]);
   const selectedProduct = productCards.find((product) => product.key === selectedProductKey) || productCards[0] || null;
   const activeProductKey = selectedProduct?.key || '';
+  useEffect(() => {
+    if (unavailable || !selectedProduct) return;
+    if (params.get('alta')) {
+      setLotDraft(emptyLotFormDraft(selectedProduct.label));
+      setShowGuidedLotPanel(true);
+    } else if (params.get('lote')) {
+      const match = allLots.find(lot => keyOf(lot) === masterLotKey(params.get('producto'), params.get('lote')));
+      if (!match) return;
+      setShowArchived(isArchived(archiveFor(match)));
+      setSelectedProductKey(productKey(match.productName));
+      setSelectedGuidedLotId(match.id);
+      setSelectedLotId(match.id);
+    } else return;
+    setParams({}, { replace: true });
+  }, [unavailable, params, selectedProduct, allLots, setParams]);
   const selectedSupplier = suppliers.find((supplier) => supplier.id === selectedSupplierId) || suppliers[0] || null;
   const selectedLot = lots.find((lot) => lot.id === selectedLotId) || lots[0] || null;
   const entrySupplier = suppliers.find((supplier) => supplier.id === entryDraft.supplierId) || null;
@@ -716,42 +751,17 @@ export default function TraceabilityDossierPage() {
     ].join(' ').toLowerCase();
     return needle.includes(query.toLowerCase());
   });
-  const selectedProductLots = lots.filter((lot) => productKey(lot.productName) === activeProductKey);
-  const selectedProductSupplierSummary = Array.from(
-    selectedProductLots.reduce((map, lot) => {
-      lot.entries.forEach((entry) => {
-        const supplier = suppliers.find((item) => item.id === entry.supplierId);
-        if (!supplier) return;
-        const product = supplier.products.find((item) => item.id === entry.supplierProductId);
-        const current = map.get(supplier.id) || {
-          supplier,
-          lotNumbers: new Set<string>(),
-          contributions: new Set<string>(),
-        };
-        current.lotNumbers.add(lot.lotNumber);
-        current.contributions.add(`${product?.name || entry.notes || 'Aporte'} · ${labelForCategory(entry.stage)}`);
-        map.set(supplier.id, current);
-      });
-      return map;
-    }, new Map<string, { supplier: Supplier; lotNumbers: Set<string>; contributions: Set<string> }>())
-      .values(),
-  );
-  const selectedProductDocumentCount = selectedProductLots.reduce(
-    (total, lot) => (
-      total
-      + DOCUMENT_GROUPS.reduce((docTotal, group) => docTotal + (lot.attachments[group.key]?.length || 0), 0)
-      + lot.entries.reduce((entryTotal, entry) => entryTotal + fileCount(entry), 0)
-      + lot.analyses.reduce((analysisTotal, analysis) => analysisTotal + analysis.attachments.length, 0)
-    ),
-    0,
-  );
-  const selectedProductQuantityUnit = selectedProduct?.mode === 'ENSAMBLAJE'
+  const selectedProductLots = lots.filter((lot) => productKey(lot.productName) === activeProductKey)
+    .sort((a, b) => b.lotNumber.localeCompare(a.lotNumber, 'es', { numeric: true }));
+  const unmatchedDocuments = Array.from(documents).filter(([id]) =>
+    id.startsWith(activeProductKey + '|') && !master.has(id) && !deleted.includes(id));
+  const selectedProductQuantityUnit = selectedProduct?.vialsPerBox > 0
     ? 'viales'
     : selectedProduct?.mode === 'KIT'
       ? 'kits'
       : 'unidades';
   const selectedProductModeLabel = selectedProduct
-    ? `${selectedProduct.mode}${selectedProduct.vialsPerBox > 0 ? ` · ${selectedProduct.vialsPerBox} viales/caja` : ''}`
+    ? `${selectedProduct.vialsPerBox ? selectedProduct.vialsPerBox + (selectedProduct.vialsPerBox === 1 ? ' vial por caja' : ' viales por caja') : selectedProduct.mode}`
     : '-';
 
   const updateSupplierDraft = (key: keyof typeof supplierDraft, value: string) => {
@@ -815,96 +825,62 @@ export default function TraceabilityDossierPage() {
 
   const lotProductMetaFor = (productName: string) => (
     productCards.find((product) => product.key === productKey(productName))
-    || selectedProduct
     || null
   );
 
   const boxCountFor = (productName: string, quantity: string) => {
     const meta = lotProductMetaFor(productName);
-    const units = toNumber(quantity);
-    if (!meta || meta.vialsPerBox <= 0 || units <= 0) return '';
-    const boxes = units / meta.vialsPerBox;
-    return String(Number(boxes.toFixed(2)));
+    const factor = boxFactor(productName, meta?.vialsPerBox);
+    return factor && clean(quantity) ? String(Math.floor(vialCount(quantity) / factor)) : '';
   };
 
-  const dossierMasterLotRows = useMemo(() => {
+  const updateMaster = (lot: FinalLot, patch: GenericRow) => {
+    const key = keyOf(lot);
     const now = new Date().toISOString();
-    return lots
-      .map((lot) => {
-        const producto = productKey(lot.productName);
-        const lote = clean(lot.lotNumber);
-        if (!producto || !lote) return null;
-        const primaryQuantity = clean(lot.deliveryNoteQuantity) || clean(lot.quantity);
-        return {
-          producto,
-          lote,
-          fecha_alta: clean(lot.deliveryDate),
-          fecha_caducidad: clean(lot.expiryDate),
-          dias_restantes: '',
-          semaforo_caducidad: '',
-          notas: clean(lot.processNotes),
-          viales_recibidos: primaryQuantity,
-          estado: 'ACTIVO',
-          ensamblaje_finalizado: 'NO',
-          origen_dossier_trazabilidad: 'SI',
-          lastChangedAt: clean(lot.updatedAt) || now,
-        } satisfies GenericRow;
-      })
-      .filter(Boolean) as GenericRow[];
-  }, [lots]);
-
-  const canetLotesSignature = useMemo(
-    () => (Array.isArray(canetLotes) ? canetLotes : [])
-      .map((row) => masterLotKey(row?.producto, row?.lote))
-      .filter((key) => !key.endsWith('|'))
-      .sort()
-      .join('||'),
-    [canetLotes],
-  );
-
-  useEffect(() => {
-    if (loading || canetLotesLoading || dossierSave.syncError || canetSave.syncError || dossierMasterLotRows.length === 0) return;
-
-    setCanetLotes((prev) => {
-      const rows = Array.isArray(prev) ? prev : [];
-      const nextRows = [...rows];
-      let changed = false;
-
-      dossierMasterLotRows.forEach((syncRow) => {
-        const key = masterLotKey(syncRow.producto, syncRow.lote);
-        if (!key || key.endsWith('|')) return;
-        const index = nextRows.findIndex((row) => masterLotKey(row?.producto, row?.lote) === key);
-
-        if (index < 0) {
-          nextRows.unshift(syncRow);
-          changed = true;
-          return;
-        }
-
-        const current = nextRows[index];
-        const repaired = {
-          ...current,
-          producto: syncRow.producto,
-          lote: clean(current.lote) || syncRow.lote,
-          fecha_alta: clean(current.fecha_alta) || syncRow.fecha_alta,
-          fecha_caducidad: clean(current.fecha_caducidad) || syncRow.fecha_caducidad,
-          notas: clean(current.notas) || syncRow.notas,
-          viales_recibidos: clean(current.viales_recibidos) || syncRow.viales_recibidos,
-          estado: clean(current.estado) || 'ACTIVO',
-          ensamblaje_finalizado: clean(current.ensamblaje_finalizado) || 'NO',
-          origen_dossier_trazabilidad: clean(current.origen_dossier_trazabilidad) || 'SI',
-          lastChangedAt: clean(current.lastChangedAt) || syncRow.lastChangedAt,
-        };
-
-        if (JSON.stringify(repaired) !== JSON.stringify(current)) {
-          nextRows[index] = repaired;
-          changed = true;
-        }
-      });
-
-      return changed ? nextRows : prev;
+    setCanetLotes(prev => {
+      const matches = prev.filter(row => masterLotKey(row.producto, row.lote) === key);
+      const current = matches.find(row => row.producto === productKey(lot.productName)) || matches[0];
+      const row = {
+        estado: 'ACTIVO', ensamblaje_finalizado: 'NO', ...master.get(key), ...current,
+        producto: current?.producto || productKey(lot.productName), lote: current?.lote || lot.lotNumber,
+        ...patch, lastChangedAt: now,
+      };
+      return [row, ...prev.filter(item => item !== current)];
     });
-  }, [canetLotesLoading, canetLotesSignature, canetSave.syncError, dossierMasterLotRows, dossierSave.syncError, loading, setCanetLotes]);
+  };
+
+  const lotControl = (lot: FinalLot) => {
+    const id = keyOf(lot);
+    const row = master.get(id);
+    const identity = { id, producto: productKey(lot.productName), lote: lot.lotNumber };
+    const closure = closures.find(entry => entry.id === id);
+    const archived = isArchived(archiveFor(lot));
+    const exhausted = row?.estado === 'AGOTADO';
+    const factor = lotProductMetaFor(lot.productName)?.vialsPerBox || 0;
+    const quantity = lot.deliveryNoteQuantity || lot.quantity;
+    const assembled = stock.movements?.reduce((sum, movement) => masterLotKey(movement.producto, movement.lote) === id
+      ? sum + finishedBoxes(movement, factor) : sum, 0);
+    return <TraceabilityLotControl key={id} lot={lot} actor={actor} docs={documents.get(id) || []}
+      update={albaranes.updateState} factor={factor} received={quantity ? vialCount(quantity) : null}
+      assembled={assembled ?? null} sellable={stock.sellable ? stock.sellable.get(id) ?? 0 : null}
+      stockError={!!stock.error} refreshStock={stock.refresh}
+      confirmed={closure?.cajas_buenas} finished={(closure?.ensamblaje_finalizado ?? row?.ensamblaje_finalizado) === 'SI'}
+      exhausted={exhausted} archived={archived}
+      onFinish={boxes => {
+        const updatedAt = new Date().toISOString();
+        const value = boxes == null ? 'NO' : 'SI';
+        setClosures(prev => [{ ...identity, ensamblaje_finalizado: value, cajas_buenas: boxes, updatedAt, updatedBy: actor },
+          ...prev.filter(entry => entry.id !== id)]);
+        updateMaster(lot, { ensamblaje_finalizado: value, ensamblaje_finalizado_at: updatedAt });
+      }}
+      onExhaust={() => updateMaster(lot, { estado: exhausted ? 'ACTIVO' : 'AGOTADO', estado_actualizado_at: new Date().toISOString() })}
+      onArchive={() => {
+        const now = new Date().toISOString();
+        const action = archived ? { restoredAt: now, restoredBy: actor } : { archivedAt: now, archivedBy: actor };
+        setArchives(prev => [{ ...prev.find(entry => entry.id === id), ...identity, ...action, updatedAt: now }, ...prev.filter(entry => entry.id !== id)]);
+        setSelectedGuidedLotId('');
+      }} />;
+  };
 
   const scrollToDossierBlock = (id: string) => {
     if (typeof document === 'undefined') return;
@@ -1136,10 +1112,9 @@ export default function TraceabilityDossierPage() {
       alert('Pon el producto final y el número de lote.');
       return;
     }
-    const alreadyExists = lots.some((lot) => (
-      productKey(lot.productName) === productKey(lotDraft.productName)
-      && clean(lot.lotNumber).toLowerCase() === clean(lotDraft.lotNumber).toLowerCase()
-    ));
+    const id = masterLotKey(lotDraft.productName, lotDraft.lotNumber);
+    if (id.endsWith('|')) return alert('Introduce un número de lote válido.');
+    const alreadyExists = allLots.some(lot => keyOf(lot) === id) || deleted.includes(id);
     if (alreadyExists) {
       alert('Ese lote ya existe para este producto. Ábrelo y asocia los proveedores ahí.');
       return;
@@ -1147,14 +1122,14 @@ export default function TraceabilityDossierPage() {
     const now = new Date().toISOString();
     const meta = lotProductMetaFor(lotDraft.productName);
     const primaryQuantity = clean(lotDraft.deliveryNoteQuantity) || clean(lotDraft.quantity);
-    const calculatedBoxes = clean(lotDraft.calculatedBoxes) || boxCountFor(lotDraft.productName, primaryQuantity);
+    const calculatedBoxes = boxCountFor(lotDraft.productName, primaryQuantity);
     const nextLot: FinalLot = {
-      id: uid('lot'),
+      id: 'canet_' + id.replace('|', '_'),
       ...lotDraft,
       productName: PRODUCT_LABELS_BY_CODE[productKey(lotDraft.productName)] || lotDraft.productName,
       quantity: primaryQuantity,
       deliveryNoteQuantity: clean(lotDraft.deliveryNoteQuantity) || primaryQuantity,
-      quantityUnit: lotDraft.quantityUnit || (meta?.mode === 'ENSAMBLAJE' ? 'viales' : meta?.mode === 'KIT' ? 'kits' : 'unidades'),
+      quantityUnit: lotDraft.quantityUnit || (meta?.vialsPerBox > 0 ? 'viales' : meta?.mode === 'KIT' ? 'kits' : 'unidades'),
       calculatedBoxes,
       status: 'abierto',
       processSteps: DEFAULT_PROCESS,
@@ -1232,49 +1207,15 @@ export default function TraceabilityDossierPage() {
 
       return { ...base, suppliers: nextSuppliers, lots: [lotWithProviders, ...base.lots] };
     });
-    const inventoryProduct = productKey(lotDraft.productName);
-    const inventoryLot = clean(lotDraft.lotNumber);
-    setCanetLotes((prev) => {
-      const rows = Array.isArray(prev) ? prev : [];
-      const exists = rows.some((row) => (
-        productKey(row?.producto) === inventoryProduct
-        && clean(row?.lote).toLowerCase() === inventoryLot.toLowerCase()
-      ));
-      if (exists) {
-        return rows.map((row) => (
-          productKey(row?.producto) === inventoryProduct
-          && clean(row?.lote).toLowerCase() === inventoryLot.toLowerCase()
-            ? {
-                ...row,
-                fecha_alta: clean(lotDraft.deliveryDate) || row.fecha_alta,
-                fecha_caducidad: clean(lotDraft.expiryDate) || row.fecha_caducidad,
-                notas: clean(lotDraft.processNotes) || row.notas,
-                viales_recibidos: primaryQuantity || row.viales_recibidos,
-                origen_dossier_trazabilidad: clean(row?.origen_dossier_trazabilidad) || 'SI',
-                lastChangedAt: now,
-              }
-            : row
-        ));
-      }
-      return [{
-        producto: inventoryProduct,
-        lote: inventoryLot,
-        fecha_alta: clean(lotDraft.deliveryDate),
-        fecha_caducidad: clean(lotDraft.expiryDate),
-        dias_restantes: '',
-        semaforo_caducidad: '',
-        notas: clean(lotDraft.processNotes),
-        viales_recibidos: primaryQuantity,
-        estado: 'ACTIVO',
-        ensamblaje_finalizado: 'NO',
-        origen_dossier_trazabilidad: 'SI',
-        lastChangedAt: now,
-      }, ...rows];
+    updateMaster(nextLot, {
+      fecha_alta: nextLot.deliveryDate, fecha_caducidad: nextLot.expiryDate, notas: nextLot.processNotes,
+      viales_recibidos: primaryQuantity, origen_dossier_trazabilidad: 'SI',
     });
     setSelectedLotId(nextLot.id);
     setSelectedGuidedLotId(nextLot.id);
     setExpandedLotIds((prev) => Array.from(new Set([...prev, nextLot.id])));
     setLotDraft(emptyLotFormDraft(selectedProduct?.label || ''));
+    setShowGuidedLotPanel(false);
     setLotProviderDrafts([emptyGuidedLotProviderDraft()]);
     confirmSave('Lote final creado.');
   };
@@ -1370,11 +1311,9 @@ export default function TraceabilityDossierPage() {
       clean(draft.receivedQuantity) ? `Cantidad entregada: ${clean(draft.receivedQuantity)}` : '',
     ].filter(Boolean).join(' · ');
     const processNotes = [quantityLine, clean(draft.notes)].filter(Boolean).join('\n');
-    const existingLot = lots.find((lot) => (
-      productKey(lot.productName) === productKey(productName)
-      && clean(lot.lotNumber).toLowerCase() === clean(draft.lotNumber).toLowerCase()
-    ));
-    const nextLotId = existingLot?.id || uid('lot');
+    const id = masterLotKey(productName, draft.lotNumber);
+    const existingLot = allLots.find(lot => keyOf(lot) === id);
+    const nextLotId = existingLot?.id || 'canet_' + id.replace('|', '_');
     const nextEntry: TraceabilityEntry = {
       id: uid('ent'),
       supplierId: supplier.id,
@@ -1802,138 +1741,28 @@ export default function TraceabilityDossierPage() {
   const startGuidedLotEdit = (lot: FinalLot) => {
     setEditingLotId(lot.id);
     setLotEditContext(null);
-    setGuidedLotEditDraft({
-      productName: lot.productName,
-      lotNumber: lot.lotNumber,
-      quantity: lot.quantity,
-      quantityUnit: lot.quantityUnit,
-      deliveryDate: lot.deliveryDate,
-      albaranNumber: lot.albaranNumber,
-      zohoPurchaseOrder: lot.zohoPurchaseOrder,
-      zohoInvoiceNumber: lot.zohoInvoiceNumber,
-      deliveryNoteQuantity: lot.deliveryNoteQuantity,
-      calculatedBoxes: lot.calculatedBoxes,
-      manufactureDate: lot.manufactureDate,
-      expiryDate: lot.expiryDate,
-      processNotes: lot.processNotes,
-      attachments: lot.attachments,
-    });
     setSelectedLotId(lot.id);
     setSelectedGuidedLotId(lot.id);
   };
 
-  const saveGuidedLotEdit = () => {
-    const currentLot = lots.find((lot) => lot.id === editingLotId);
-    if (!currentLot) return;
-    if (!clean(guidedLotEditDraft.productName) || !clean(guidedLotEditDraft.lotNumber)) {
-      alert('El lote necesita producto y número de lote.');
-      return;
-    }
-    const now = new Date().toISOString();
-    const duplicatedLot = lots.some((lot) => (
-      lot.id !== currentLot.id
-      && productKey(lot.productName) === productKey(guidedLotEditDraft.productName)
-      && clean(lot.lotNumber).toLowerCase() === clean(guidedLotEditDraft.lotNumber).toLowerCase()
-    ));
-    if (duplicatedLot) {
-      alert('Ya existe otro lote con ese producto y número de lote.');
-      return;
-    }
-    const previousProduct = productKey(currentLot.productName);
-    const previousLot = clean(currentLot.lotNumber).toLowerCase();
-    const nextProductCode = productKey(guidedLotEditDraft.productName);
-    const nextProductName = PRODUCT_LABELS_BY_CODE[nextProductCode] || guidedLotEditDraft.productName;
-    const meta = lotProductMetaFor(nextProductName);
-    const primaryQuantity = clean(guidedLotEditDraft.deliveryNoteQuantity) || clean(guidedLotEditDraft.quantity);
-    const quantityUnit = clean(guidedLotEditDraft.quantityUnit)
-      || (meta?.mode === 'ENSAMBLAJE' ? 'viales' : meta?.mode === 'KIT' ? 'kits' : 'unidades');
-    const calculatedBoxes = clean(guidedLotEditDraft.calculatedBoxes) || boxCountFor(nextProductName, primaryQuantity);
+  const editGuided = (lot: FinalLot, patch: Partial<FinalLot>, group?: DocumentGroupKey) => {
+    setState(previous => ({
+      ...previous,
+      lots: previous.lots.map(item => {
+        if (item.id !== lot.id) return item;
+        const attachments = group ? { ...item.attachments, [group]: patch.attachments[group] } : item.attachments;
+        return { ...item, ...patch, attachments, updatedAt: new Date().toISOString() };
+      }),
+    }));
+  };
 
-    setState((prev) => {
-      const base = normalizeState(prev);
-      return {
-        ...base,
-        lots: base.lots.map((lot) => lot.id === currentLot.id
-          ? {
-              ...lot,
-              productName: nextProductName,
-              lotNumber: clean(guidedLotEditDraft.lotNumber),
-              quantity: primaryQuantity,
-              quantityUnit,
-              deliveryDate: clean(guidedLotEditDraft.deliveryDate),
-              albaranNumber: clean(guidedLotEditDraft.albaranNumber),
-              zohoPurchaseOrder: clean(guidedLotEditDraft.zohoPurchaseOrder),
-              zohoInvoiceNumber: clean(guidedLotEditDraft.zohoInvoiceNumber),
-              deliveryNoteQuantity: clean(guidedLotEditDraft.deliveryNoteQuantity) || primaryQuantity,
-              calculatedBoxes,
-              manufactureDate: clean(guidedLotEditDraft.manufactureDate),
-              expiryDate: clean(guidedLotEditDraft.expiryDate),
-              processNotes: clean(guidedLotEditDraft.processNotes),
-              attachments: guidedLotEditDraft.attachments,
-              entries: lot.entries.map((entry) => ({
-                ...entry,
-                deliveryDate: clean(guidedLotEditDraft.deliveryDate) || entry.deliveryDate,
-                albaranNumber: clean(guidedLotEditDraft.albaranNumber) || entry.albaranNumber,
-                solarisInvoiceNumber: clean(guidedLotEditDraft.zohoInvoiceNumber) || entry.solarisInvoiceNumber,
-                deliveryNoteQuantity: clean(guidedLotEditDraft.deliveryNoteQuantity) || entry.deliveryNoteQuantity,
-                quantity: primaryQuantity || entry.quantity,
-                supplierLot: clean(guidedLotEditDraft.lotNumber) || entry.supplierLot,
-                finalLotId: lot.id,
-                expiryDate: clean(guidedLotEditDraft.expiryDate) || entry.expiryDate,
-                bestBeforeDate: clean(guidedLotEditDraft.expiryDate) || entry.bestBeforeDate,
-                updatedAt: now,
-              })),
-              updatedAt: now,
-            }
-          : lot),
-      };
+  const saveGuidedLotEdit = (lot: FinalLot) => {
+    updateMaster(lot, {
+      fecha_alta: lot.deliveryDate, fecha_caducidad: lot.expiryDate, notas: lot.processNotes,
+      viales_recibidos: lot.deliveryNoteQuantity || lot.quantity, origen_dossier_trazabilidad: 'SI',
     });
-
-    setCanetLotes((prev) => {
-      const rows = Array.isArray(prev) ? prev : [];
-      let updated = false;
-      const nextRows = rows.map((row) => {
-        const samePrevious = productKey(row?.producto) === previousProduct
-          && clean(row?.lote).toLowerCase() === previousLot;
-        const sameNext = productKey(row?.producto) === nextProductCode
-          && clean(row?.lote).toLowerCase() === clean(guidedLotEditDraft.lotNumber).toLowerCase();
-        if (!samePrevious && !sameNext) return row;
-        updated = true;
-        return {
-          ...row,
-          producto: nextProductCode,
-          lote: clean(guidedLotEditDraft.lotNumber),
-          fecha_alta: clean(guidedLotEditDraft.deliveryDate),
-          fecha_caducidad: clean(guidedLotEditDraft.expiryDate),
-          notas: clean(guidedLotEditDraft.processNotes),
-          viales_recibidos: primaryQuantity,
-          estado: clean(row?.estado) || 'ACTIVO',
-          origen_dossier_trazabilidad: clean(row?.origen_dossier_trazabilidad) || 'SI',
-          lastChangedAt: now,
-        };
-      });
-      if (updated) return nextRows;
-      return [{
-        producto: nextProductCode,
-        lote: clean(guidedLotEditDraft.lotNumber),
-        fecha_alta: clean(guidedLotEditDraft.deliveryDate),
-        fecha_caducidad: clean(guidedLotEditDraft.expiryDate),
-        dias_restantes: '',
-        semaforo_caducidad: '',
-        notas: clean(guidedLotEditDraft.processNotes),
-        viales_recibidos: primaryQuantity,
-        estado: 'ACTIVO',
-        ensamblaje_finalizado: 'NO',
-        origen_dossier_trazabilidad: 'SI',
-        lastChangedAt: now,
-      }, ...rows];
-    });
-
     setEditingLotId('');
-    setGuidedLotEditDraft(emptyLotFormDraft(selectedProduct?.label || ''));
-    if (nextProductCode) setSelectedProductKey(nextProductCode);
-    setSelectedGuidedLotId(currentLot.id);
-    confirmSave('Lote editado y sincronizado con maestros.');
+    confirmSave('Lote editado.');
   };
 
   const startLotProviderEntryEdit = (entry: TraceabilityEntry) => {
@@ -2046,28 +1875,6 @@ export default function TraceabilityDossierPage() {
     confirmSave('Proveedor quitado del lote.');
   };
 
-  const deleteLot = (lot: FinalLot) => {
-    if (!window.confirm(`¿Eliminar completamente ${lot.productName} · lote ${lot.lotNumber}?`)) return;
-    setState((prev) => {
-      const base = normalizeState(prev);
-      return {
-        ...base,
-        lots: base.lots.filter((item) => item.id !== lot.id),
-      };
-    });
-    if (selectedLotId === lot.id) setSelectedLotId('');
-    if (selectedGuidedLotId === lot.id) setSelectedGuidedLotId('');
-    setCanetLotes((prev) => {
-      const rows = Array.isArray(prev) ? prev : [];
-      return rows.filter((row) => {
-        const sameLot = productKey(row?.producto) === productKey(lot.productName)
-          && clean(row?.lote).toLowerCase() === clean(lot.lotNumber).toLowerCase();
-        return !(sameLot && clean(row?.origen_dossier_trazabilidad).toUpperCase() === 'SI');
-      });
-    });
-    confirmSave('Lote eliminado.');
-  };
-
   const deleteAnalysis = (analysisId: string) => {
     if (!selectedLot || !window.confirm('¿Eliminar este análisis del lote?')) return;
     setState((prev) => {
@@ -2120,7 +1927,7 @@ export default function TraceabilityDossierPage() {
         ['Albarán', safePdfText(lot.albaranNumber) || '-'],
         ['Orden de compra Zoho', safePdfText(lot.zohoPurchaseOrder) || '-'],
         ['Factura Zoho / Solaris', safePdfText(lot.zohoInvoiceNumber) || '-'],
-        ['Cajas calculadas', safePdfText(lot.calculatedBoxes) || '-'],
+        ['Cajas calculadas', boxCountFor(lot.productName, lot.deliveryNoteQuantity || lot.quantity) || '-'],
         ['Formato de recepción', safePdfText(receptionFormats) || '-'],
         ['Fecha montaje/fabricación', safePdfText(lot.manufactureDate) || '-'],
         ['Caducidad / consumo preferente final', safePdfText(lot.expiryDate) || '-'],
@@ -2215,6 +2022,16 @@ export default function TraceabilityDossierPage() {
       });
     }
 
+    const linked = documents.get(keyOf(lot)) || [];
+    const history = linked.flatMap(document => document.damageHistory);
+    if (history.length) {
+      autoTable(doc, {
+        head: [['Fecha', 'Tipo de daño', 'Viales', 'Comentario', 'Registrado por']],
+        body: history.map(entry => [new Date(entry.createdAt).toLocaleDateString('es-ES'),
+          entry.kind === 'envio' ? 'Envío' : 'Producción', entry.quantity, entry.comment, entry.createdBy]),
+        styles: { fontSize: 8, cellPadding: 5 },
+      });
+    }
     doc.save(`dossier-trazabilidad-${lot.productName}-${lot.lotNumber}.pdf`.replace(/[^\w.-]+/g, '-').toLowerCase());
   };
 
@@ -2262,13 +2079,18 @@ export default function TraceabilityDossierPage() {
   return (
     <div className="min-h-screen bg-slate-50">
       <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 md:px-6">
-        {(loading || canetLotesLoading) && <p role="status">Cargando trazabilidad y lotes de Canet…</p>}
+        {unavailable && <p role="status">Esperando los datos de Trazabilidad, Canet y Albaranes para habilitar la edición…</p>}
         <div className="sticky top-2 z-20 grid gap-2 empty:hidden md:grid-cols-2">
           {[
+            { label: 'Productos', save: productsRead },
             { label: 'Dossier de trazabilidad', save: dossierSave },
             { label: 'Lotes de Canet', save: canetSave },
+            { label: 'Historial de dañados', save: albaranes.save },
+            { label: 'Ensamblaje', save: closureSave },
+            { label: 'Archivo', save: archiveSave },
+            { label: 'Bajas', save: deletedSave },
           ].map(({ label, save }) => (
-            (save.status !== 'idle' || save.syncError) && (
+            (['error', 'saving'].includes(save.status) || save.syncError) && (
               <section key={label} aria-label={label} className="rounded-xl border bg-white p-2 shadow-sm">
                 <h2 className="mb-1 text-xs font-bold text-slate-800">{label}</h2>
                 <SharedSaveStatus persistence={save} />
@@ -2276,88 +2098,27 @@ export default function TraceabilityDossierPage() {
             )
           ))}
         </div>
+        {[dossierSave, canetSave, closureSave, archiveSave, albaranes.save].some(save => save.status === 'saved') &&
+          [dossierSave, canetSave, closureSave, archiveSave, albaranes.save].every(save => !save.syncError && ['idle', 'saved'].includes(save.status)) &&
+          <p role="status" className="text-sm font-bold text-teal-800">Cambios guardados en el servidor.</p>}
         <div className="rounded-2xl border border-teal-100 bg-white p-5 shadow-sm">
-          <p className="text-xs font-black uppercase tracking-[0.22em] text-teal-700">Centro de mando / Operación</p>
-          <h1 className="mt-1 text-2xl font-black text-slate-950">Dossier trazabilidad</h1>
-          <p className="mt-2 max-w-3xl text-sm font-semibold text-slate-600">
-            Crea proveedores en una bolsa general y después entra a cada producto maestro para dar de alta sus lotes con los proveedores que correspondan.
-          </p>
-          <details className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
-            <summary className="cursor-pointer text-sm font-black text-slate-900">FAQ rápido</summary>
-            <div className="mt-3 grid gap-2 text-sm font-semibold text-slate-600 md:grid-cols-2">
-              <p><span className="font-black text-slate-900">Proveedor:</span> datos legales, registro sanitario, notas y contrato Solaris/proveedor.</p>
-              <p><span className="font-black text-slate-900">Lote:</span> producto maestro, lote, albarán, cantidades, caducidad y documentos de recepción.</p>
-              <p><span className="font-black text-slate-900">Proveedor asociado:</span> proveedor que participa en ese lote, como mezcla, envasado, cartonaje o acondicionamiento.</p>
-              <p><span className="font-black text-slate-900">Inventario:</span> al crear un lote aquí, también se da de alta en maestros de Canet si no existía.</p>
-            </div>
+          <h1 className="text-2xl font-black text-slate-950">Trazabilidad</h1>
+          <p className="mt-1 text-sm font-medium text-slate-600">Elige un producto y abre su lote para registrar daños, consultar documentos o finalizar el ensamblaje.</p>
+          <details className="mt-3 rounded-xl border border-slate-200">
+            <summary className="cursor-pointer px-4 py-3 text-sm font-bold text-teal-800">Informes mensuales de albaranes y daños · PDF y Excel</summary>
+            {unavailable ? <p className="px-4 pb-3">Esperando los datos del informe…</p> :
+              <MonthlyLotReports products={albaranes.products} lots={allLots} />}
           </details>
         </div>
-
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-            <div>
-              <p className="text-xs font-black uppercase tracking-[0.2em] text-slate-500">Bolsa general</p>
-              <h2 className="mt-1 text-xl font-black text-slate-950">Proveedores independientes</h2>
-              <p className="mt-1 text-sm font-semibold text-slate-600">
-                Da de alta proveedores una vez. Luego podrás asociarlos a uno o varios lotes dentro de cualquier producto.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowGuidedProviderPanel((prev) => !prev)}
-              className="inline-flex items-center justify-between gap-3 rounded-2xl border border-teal-200 bg-teal-50 px-4 py-3 text-left text-sm font-black text-teal-950 shadow-sm hover:bg-teal-100"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Building2 size={18} />
-                Crear proveedor
-              </span>
-              {showGuidedProviderPanel ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-            </button>
-          </div>
-
-          {showGuidedProviderPanel && (
-            <div className="mt-3 rounded-2xl border border-teal-200 bg-teal-50/60 p-3">
-              <p className="text-xs font-black uppercase tracking-widest text-teal-700">Datos del proveedor</p>
-              <div className="mt-2 grid gap-2 md:grid-cols-4">
-                <input value={supplierDraft.name} onChange={(e) => updateSupplierDraft('name', e.target.value)} placeholder="Nombre proveedor" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <input value={supplierDraft.fiscalName} onChange={(e) => updateSupplierDraft('fiscalName', e.target.value)} placeholder="Razón social" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <input value={supplierDraft.taxId} onChange={(e) => updateSupplierDraft('taxId', e.target.value)} placeholder="NIF/CIF" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <input value={supplierDraft.sanitaryRegister} onChange={(e) => updateSupplierDraft('sanitaryRegister', e.target.value)} placeholder="Registro sanitario" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <input value={supplierDraft.phone} onChange={(e) => updateSupplierDraft('phone', e.target.value)} placeholder="Teléfono" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <input value={supplierDraft.email} onChange={(e) => updateSupplierDraft('email', e.target.value)} placeholder="Email" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
-                <textarea value={supplierDraft.address} onChange={(e) => updateSupplierDraft('address', e.target.value)} placeholder="Dirección" className="min-h-[40px] rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold outline-none focus:border-teal-400 md:col-span-2" />
-                <textarea value={supplierDraft.notes} onChange={(e) => updateSupplierDraft('notes', e.target.value)} placeholder="Notas del proveedor" className="min-h-[58px] rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold outline-none focus:border-teal-400 md:col-span-4" />
-                <div className="rounded-xl border border-slate-100 bg-white p-3 md:col-span-4">
-                  <p className="mb-2 text-xs font-black uppercase tracking-widest text-slate-500">Contrato Solaris con proveedor</p>
-                  <FileUploader
-                    folderPath="traceability/supplier-contracts"
-                    existingFiles={supplierDraft.contracts}
-                    onUploadComplete={(files) => setSupplierDraft((prev) => ({ ...prev, contracts: files }))}
-                    compact
-                    maxSizeMB={20}
-                  />
-                </div>
-              </div>
-              <button type="button" onClick={addSupplier} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
-                <Plus size={16} />
-                Crear proveedor
-              </button>
-            </div>
-          )}
-        </section>
 
         <section className="rounded-2xl border border-teal-200 bg-white p-4 shadow-sm">
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
             <div>
-              <p className="text-xs font-black uppercase tracking-[0.2em] text-teal-700">Vista guiada por producto</p>
-              <h2 className="mt-1 text-xl font-black text-slate-950">Productos → lotes → proveedores asociados</h2>
-              <p className="mt-1 text-sm font-semibold text-slate-600">
-                Elige un producto maestro, crea sus lotes y vincula los proveedores que participaron en cada lote.
-              </p>
+              <h2 className="text-xl font-black text-slate-950">Productos y lotes</h2>
             </div>
             {selectedProduct && (
               <div className="rounded-xl border border-teal-100 bg-teal-50 px-3 py-2 text-right">
-                <p className="text-[11px] font-black uppercase tracking-widest text-teal-700">Modo maestro</p>
+                <p className="text-[11px] font-black uppercase tracking-widest text-teal-700">Presentación</p>
                 <p className="text-sm font-black text-teal-950">{selectedProductModeLabel}</p>
               </div>
             )}
@@ -2378,11 +2139,10 @@ export default function TraceabilityDossierPage() {
                     setSelectedProductKey(product.key);
                     setSelectedGuidedLotId('');
                     setShowGuidedLotPanel(false);
-                    setShowGuidedProviderPanel(false);
                     setLotDraft((prev) => ({
                       ...prev,
                       productName: product.label,
-                      quantityUnit: product.mode === 'ENSAMBLAJE' ? 'viales' : product.mode === 'KIT' ? 'kits' : 'unidades',
+                      quantityUnit: product.vialsPerBox > 0 ? 'viales' : product.mode === 'KIT' ? 'kits' : 'unidades',
                       calculatedBoxes: boxCountFor(product.label, prev.deliveryNoteQuantity || prev.quantity),
                     }));
                   }}
@@ -2417,16 +2177,16 @@ export default function TraceabilityDossierPage() {
                 >
                   <span className="inline-flex items-center gap-2">
                     <Package size={18} />
-                    Dar de alta lote
+                    Crear nuevo lote
                   </span>
                   {showGuidedLotPanel ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
                 </button>
               </div>
 
-              {showGuidedLotPanel && (
-                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <fieldset disabled={unavailable} className="min-w-0">
+                {showGuidedLotPanel && (
                   <div className="rounded-2xl border border-slate-200 bg-white p-3">
-                    <p className="text-xs font-black uppercase tracking-widest text-slate-500">Crear nuevo lote</p>
+                    <p className="text-xs font-black uppercase tracking-widest text-slate-500">Datos del nuevo lote</p>
                     <div className="mt-3 grid gap-2 md:grid-cols-4">
                       <label className="grid gap-1">
                         <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Producto maestro</span>
@@ -2439,7 +2199,7 @@ export default function TraceabilityDossierPage() {
                             setLotDraft((prev) => ({
                               ...prev,
                               productName: next.label,
-                              quantityUnit: next.mode === 'ENSAMBLAJE' ? 'viales' : next.mode === 'KIT' ? 'kits' : 'unidades',
+                              quantityUnit: next.vialsPerBox > 0 ? 'viales' : next.mode === 'KIT' ? 'kits' : 'unidades',
                               calculatedBoxes: boxCountFor(next.label, prev.deliveryNoteQuantity || prev.quantity),
                             }));
                           }}
@@ -2451,7 +2211,7 @@ export default function TraceabilityDossierPage() {
                       <input
                         value={lotDraft.lotNumber}
                         onChange={(e) => setLotDraft((prev) => ({ ...prev, lotNumber: e.target.value }))}
-                        placeholder="Nº lote"
+                        id="new-trace-lot" placeholder="Nº lote"
                         className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400"
                       />
                       <input
@@ -2502,8 +2262,8 @@ export default function TraceabilityDossierPage() {
                       <label className="grid gap-1">
                         <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Cajas calculadas</span>
                         <input
-                          value={lotDraft.calculatedBoxes || boxCountFor(selectedProduct.label, lotDraft.deliveryNoteQuantity || lotDraft.quantity)}
-                          onChange={(e) => setLotDraft((prev) => ({ ...prev, calculatedBoxes: e.target.value }))}
+                          value={boxCountFor(selectedProduct.label, lotDraft.deliveryNoteQuantity || lotDraft.quantity)}
+                          readOnly
                           placeholder="Automático si aplica"
                           className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400"
                         />
@@ -2620,22 +2380,28 @@ export default function TraceabilityDossierPage() {
                         </div>
                       )}
                     </div>
-                    <button type="button" onClick={addLot} disabled={loading || canetLotesLoading || !!dossierSave.syncError || !!canetSave.syncError} className="disabled:opacity-50 mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
+                    <button type="button" onClick={addLot} disabled={unavailable} className="disabled:opacity-50 mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
                       <Plus size={16} />
                       Crear lote
                     </button>
                   </div>
 
+                )}
                   <div className="mt-3 rounded-2xl border border-teal-200 bg-white p-3">
+                    <label className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-800">
+                      <input type="checkbox" checked={showArchived} onChange={e => setShowArchived(e.target.checked)} />
+                      Incluir lotes archivados
+                    </label>
                     <div className="flex items-start justify-between gap-3">
                       <div>
                         <p className="text-xs font-black uppercase tracking-widest text-teal-700">Lotes de {selectedProduct.label}</p>
-                        <p className="text-sm font-semibold text-slate-600">Abre un lote para asociar proveedores o revisar su dossier.</p>
+                        <p className="text-sm font-semibold text-slate-600">Abre el lote y elige «Registrar daño de producción» o «Registrar daño de envío».</p>
                       </div>
                       <span className="rounded-full bg-teal-50 px-3 py-1 text-xs font-black text-teal-800">{selectedProductLots.length} lote(s)</span>
                     </div>
                     <div className="mt-3 grid gap-2">
                       {selectedProductLots.map((lot) => {
+                        const draft = { ...lot, ...state.lots.find(raw => raw.id === lot.id) };
                         const isLotSelected = selectedGuidedLotId === lot.id;
                         const supplierNames = Array.from(new Set(lot.entries.map((entry) => suppliers.find((supplier) => supplier.id === entry.supplierId)?.name).filter(Boolean)));
                         return (
@@ -2654,7 +2420,7 @@ export default function TraceabilityDossierPage() {
 	                                  Albarán {lot.albaranNumber || '-'} · {lot.quantity || '-'} {lot.quantityUnit || selectedProductQuantityUnit} · {supplierNames.length} proveedor(es)
 	                                </span>
 	                              </span>
-	                              <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-slate-600">{lot.status}</span>
+	                              <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-slate-600">{isArchived(archiveFor(lot)) ? 'Archivado' : master.get(keyOf(lot))?.estado === 'AGOTADO' ? 'Agotado' : lot.status}</span>
 	                            </button>
 	                            {isLotSelected && (
 	                              <div className="mt-3 space-y-3">
@@ -2666,72 +2432,47 @@ export default function TraceabilityDossierPage() {
 	                                  >
 	                                    <Edit2 size={14} />
 	                                    Editar lote
-	                                  </button>
-	                                  <button
-	                                    type="button"
-	                                    onClick={() => deleteLot(lot)}
-	                                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-black text-rose-700 hover:bg-rose-100"
-	                                  >
-	                                    <Trash2 size={14} />
-	                                    Eliminar lote
-	                                  </button>
+                                    </button>
+                                    <button type="button" onClick={() => downloadLotPdf(lot)}
+                                      className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-white px-3 py-2 text-xs font-bold text-teal-800 hover:bg-teal-50">
+                                      <Download size={14} /> Descargar ficha del lote
+                                    </button>
+
 	                                </div>
 	                                {editingLotId === lot.id && !lotEditContext && (
 	                                  <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-3">
-	                                    <p className="text-xs font-black uppercase tracking-widest text-amber-800">Editar datos del lote</p>
-	                                    <div className="mt-3 grid gap-2 md:grid-cols-4">
-	                                      <label className="grid gap-1">
-	                                        <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Producto maestro</span>
-	                                        <select
-	                                          value={productKey(guidedLotEditDraft.productName)}
-	                                          onChange={(event) => {
-	                                            const next = productCards.find((product) => product.key === event.target.value);
-	                                            if (!next) return;
-	                                            setGuidedLotEditDraft((prev) => ({
-	                                              ...prev,
-	                                              productName: next.label,
-	                                              quantityUnit: next.mode === 'ENSAMBLAJE' ? 'viales' : next.mode === 'KIT' ? 'kits' : 'unidades',
-	                                              calculatedBoxes: boxCountFor(next.label, prev.deliveryNoteQuantity || prev.quantity),
-	                                            }));
-	                                          }}
-	                                          className="h-10 rounded-xl border border-amber-100 bg-white px-3 text-sm font-bold outline-none focus:border-amber-400"
-	                                        >
-	                                          {productCards.map((product) => <option key={product.key} value={product.key}>{product.label}</option>)}
-	                                        </select>
-	                                      </label>
-	                                      <input value={guidedLotEditDraft.lotNumber} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, lotNumber: e.target.value }))} placeholder="Nº lote" className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      <input value={guidedLotEditDraft.albaranNumber} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, albaranNumber: e.target.value }))} placeholder="Nº albarán" className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      <label className="grid gap-1">
-	                                        <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Fecha entrada</span>
-	                                        <input type="date" value={guidedLotEditDraft.deliveryDate} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, deliveryDate: e.target.value }))} className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      </label>
-	                                      <input value={guidedLotEditDraft.zohoPurchaseOrder} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, zohoPurchaseOrder: e.target.value }))} placeholder="Orden de compra Zoho" className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      <input value={guidedLotEditDraft.zohoInvoiceNumber} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, zohoInvoiceNumber: e.target.value }))} placeholder="Factura Zoho / Solaris" className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      <label className="grid gap-1">
-	                                        <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Cantidad según albarán ({guidedLotEditDraft.quantityUnit || selectedProductQuantityUnit})</span>
-	                                        <input
-	                                          value={guidedLotEditDraft.deliveryNoteQuantity}
-	                                          onChange={(e) => {
-	                                            const quantity = e.target.value;
-	                                            setGuidedLotEditDraft((prev) => ({
-	                                              ...prev,
-	                                              deliveryNoteQuantity: quantity,
-	                                              quantity,
-	                                              calculatedBoxes: boxCountFor(prev.productName || selectedProduct.label, quantity),
-	                                            }));
-	                                          }}
-	                                          placeholder="Cantidad"
-	                                          className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400"
-	                                        />
-	                                      </label>
-	                                      <input value={guidedLotEditDraft.calculatedBoxes || boxCountFor(guidedLotEditDraft.productName || selectedProduct.label, guidedLotEditDraft.deliveryNoteQuantity || guidedLotEditDraft.quantity)} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, calculatedBoxes: e.target.value }))} placeholder="Cajas calculadas" className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      <label className="grid gap-1">
-	                                        <span className="text-[11px] font-black uppercase tracking-widest text-slate-500">Caducidad/consumo pref.</span>
-	                                        <input type="date" value={guidedLotEditDraft.expiryDate} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, expiryDate: e.target.value }))} className="h-10 rounded-xl border border-amber-100 px-3 text-sm font-semibold outline-none focus:border-amber-400" />
-	                                      </label>
-	                                      <textarea value={guidedLotEditDraft.processNotes} onChange={(e) => setGuidedLotEditDraft((prev) => ({ ...prev, processNotes: e.target.value }))} placeholder="Notas del lote" className="min-h-[70px] rounded-xl border border-amber-100 px-3 py-2 text-sm font-semibold outline-none focus:border-amber-400 md:col-span-3" />
-	                                    </div>
-	                                    <div className="mt-3 rounded-xl border border-amber-100 bg-white p-2">
+	                                    <p className="text-xs font-black uppercase tracking-widest text-amber-800">Editar datos del lote · Guardado automático</p>
+                                      <p className="mt-1 text-xs text-slate-700">El producto y el número de lote identifican sus movimientos y albaranes.</p>
+                                      <div className="mt-3 grid gap-2 text-xs font-semibold text-slate-700 md:grid-cols-3">
+                                        {([
+                                          ['albaranNumber', 'Nº albarán'], ['zohoPurchaseOrder', 'Orden de compra Zoho'],
+                                          ['zohoInvoiceNumber', 'Factura Zoho / Solaris'], ['deliveryDate', 'Fecha de entrega'],
+                                          ['manufactureDate', 'Fecha de fabricación'], ['expiryDate', 'Caducidad / consumo preferente'],
+                                        ] as const).map(([field, title]) => (
+                                          <label key={field}>{title}
+                                            <input type={field.endsWith('Date') ? 'date' : 'text'} placeholder={title}
+                                              className="mt-1 block w-full rounded-lg border p-2 text-sm text-slate-950"
+                                              value={draft[field] ?? ''} onChange={e => editGuided(lot, { [field]: e.target.value })} />
+                                          </label>
+                                        ))}
+                                        <label>Cantidad según albarán ({selectedProductQuantityUnit})
+                                          <input className="mt-1 block w-full rounded-lg border p-2 text-sm text-slate-950"
+                                            value={draft.deliveryNoteQuantity || draft.quantity || ''} onChange={e => {
+                                              const quantity = e.target.value;
+                                              editGuided(lot, { deliveryNoteQuantity: quantity, quantity, quantityUnit: selectedProductQuantityUnit,
+                                                calculatedBoxes: boxCountFor(lot.productName, quantity) });
+                                            }} />
+                                        </label>
+                                        <label>Cajas calculadas
+                                          <input readOnly className="mt-1 block w-full rounded-lg border p-2 text-sm text-slate-950"
+                                            value={boxCountFor(lot.productName, lot.deliveryNoteQuantity || lot.quantity)} />
+                                        </label>
+                                        <label className="md:col-span-3">Notas del lote
+                                          <textarea value={draft.processNotes || ''} onChange={e => editGuided(lot, { processNotes: e.target.value })}
+                                            placeholder="Notas del lote" className="mt-1 block w-full rounded-lg border p-2 text-sm text-slate-950" />
+                                        </label>
+                                      </div>
+                                      <div className="mt-3 rounded-xl border border-amber-100 bg-white p-2">
 	                                      <button
 	                                        type="button"
 	                                        onClick={() => toggleExpanded(setExpandedDocumentBlockIds, documentBlockKeyFor('edit-lot-docs', lot.id))}
@@ -2741,7 +2482,7 @@ export default function TraceabilityDossierPage() {
 	                                          {expandedDocumentBlockIds.includes(documentBlockKeyFor('edit-lot-docs', lot.id)) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
 	                                          Documentos del lote
 	                                        </span>
-	                                        <span>{DOCUMENT_GROUPS.reduce((total, group) => total + (guidedLotEditDraft.attachments[group.key]?.length || 0), 0)} adjunto(s)</span>
+	                                        <span>{DOCUMENT_GROUPS.reduce((total, group) => total + (lot.attachments[group.key]?.length || 0), 0)} adjunto(s)</span>
 	                                      </button>
 	                                      {expandedDocumentBlockIds.includes(documentBlockKeyFor('edit-lot-docs', lot.id)) && (
 	                                        <div className="mt-2 grid gap-2 md:grid-cols-3">
@@ -2750,9 +2491,9 @@ export default function TraceabilityDossierPage() {
 	                                              <p className="text-xs font-black uppercase tracking-widest text-slate-600">{group.label}</p>
 	                                              <p className="mb-2 text-xs font-semibold text-slate-500">{group.hint}</p>
 	                                              <FileUploader
-	                                                folderPath={`traceability/lots/${productKey(guidedLotEditDraft.productName) || activeProductKey}/${lot.id}/${group.key}`}
-	                                                existingFiles={guidedLotEditDraft.attachments[group.key]}
-	                                                onUploadComplete={(files) => setGuidedLotEditDraft((prev) => ({ ...prev, attachments: { ...prev.attachments, [group.key]: files } }))}
+	                                                folderPath={`traceability/lots/${productKey(lot.productName) || activeProductKey}/${lot.id}/${group.key}`}
+	                                                existingFiles={lot.attachments[group.key]}
+	                                                onUploadComplete={(files) => editGuided(lot, { attachments: { ...lot.attachments, [group.key]: files } }, group.key)}
 	                                                compact
 	                                                maxSizeMB={20}
 	                                              />
@@ -2762,24 +2503,28 @@ export default function TraceabilityDossierPage() {
 	                                      )}
 	                                    </div>
 	                                    <div className="mt-3 flex flex-wrap gap-2">
-	                                      <button type="button" onClick={saveGuidedLotEdit} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-sm font-black text-white hover:bg-amber-700">
+	                                      <button type="button" onClick={() => saveGuidedLotEdit(lot)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-sm font-black text-white hover:bg-amber-700">
 	                                        <Save size={16} />
 	                                        Guardar lote
 	                                      </button>
 	                                      <button type="button" onClick={() => setEditingLotId('')} className="rounded-xl border border-amber-200 bg-white px-4 py-2 text-sm font-black text-amber-800 hover:bg-amber-50">
-	                                        Cancelar
+	                                        Cerrar
 	                                      </button>
 	                                    </div>
 	                                  </div>
 	                                )}
-	                                <div className="grid gap-2 md:grid-cols-4">
+	                                {lotControl(lot)}
+                                <div className="grid gap-2 md:grid-cols-4">
 	                                  <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Orden Zoho: {lot.zohoPurchaseOrder || '-'}</p>
-                                  <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Factura: {lot.zohoInvoiceNumber || '-'}</p>
-                                  <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Cajas calculadas: {lot.calculatedBoxes || '-'}</p>
+                                  <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Factura: {lot.zohoInvoiceNumber || lot.entries.map(entry => entry.solarisInvoiceNumber).filter(Boolean).join(', ') || 'Sin número'}</p>
+                                  <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Fecha de entrega: {lot.deliveryDate || '-'}</p>
                                   <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Caducidad: {lot.expiryDate || '-'}</p>
                                 </div>
-                                <div className="rounded-xl border border-slate-200 bg-white p-3">
-                                  <p className="text-xs font-black uppercase tracking-widest text-slate-500">Proveedores asociados al lote</p>
+                                {DOCUMENT_GROUPS.map(group => [...lot.attachments[group.key], ...lot.entries.flatMap(entry => entry.attachments[group.key])].map(file =>
+                                  <a key={group.key + file.url} href={file.url} target="_blank" rel="noreferrer" className="block text-sm font-semibold text-teal-800 underline">{group.label} · {file.name}</a>))}
+                                {lot.processNotes && <p className="whitespace-pre-wrap text-sm text-slate-800">{lot.processNotes}</p>}
+                                <details className="rounded-xl border border-slate-200 bg-white p-3">
+                                  <summary className="cursor-pointer text-sm font-bold text-slate-800">Proveedores del lote ({supplierNames.length}) · Ver o asociar</summary>
                                   <div className="mt-2 grid gap-2 md:grid-cols-2">
 	                                    {lot.entries.map((entry) => {
 	                                      const supplier = suppliers.find((item) => item.id === entry.supplierId);
@@ -2817,6 +2562,7 @@ export default function TraceabilityDossierPage() {
 	                                            <div className="flex items-start justify-between gap-2">
 	                                              <div>
 	                                                <p className="text-sm font-black text-slate-950">{supplier?.name || 'Proveedor'}</p>
+                                                  {supplier && <button type="button" className="text-xs font-bold text-teal-800 underline" onClick={() => selectSupplierForProduct(supplier.id)}>Ver ficha del proveedor</button>}
 	                                                <p className="text-xs font-semibold text-slate-500">{product?.name || entry.notes || '-'} · {labelForCategory(entry.stage)}</p>
 	                                              </div>
 	                                              <div className="flex shrink-0 items-center gap-1">
@@ -2836,8 +2582,7 @@ export default function TraceabilityDossierPage() {
                                       <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-4 text-center text-sm font-bold text-slate-500 md:col-span-2">Sin proveedores asociados todavía.</p>
                                     )}
                                   </div>
-                                </div>
-                                <div className="rounded-xl border border-teal-100 bg-white p-3">
+                                <div className="mt-3 border-t border-teal-100 pt-3">
                                   <p className="text-xs font-black uppercase tracking-widest text-teal-700">Asociar proveedor a este lote</p>
                                   <div className="mt-2 grid gap-2 md:grid-cols-4">
                                     <select
@@ -2858,112 +2603,101 @@ export default function TraceabilityDossierPage() {
                                     </button>
                                   </div>
                                 </div>
+                                </details>
                               </div>
                             )}
                           </div>
                         );
                       })}
-                      {selectedProductLots.length === 0 && (
+                      {selectedProductLots.length === 0 && unmatchedDocuments.length === 0 && (
                         <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-4 text-center text-sm font-bold text-slate-500">Todavía no hay lotes de este producto.</p>
                       )}
                     </div>
                   </div>
-                </div>
-              )}
+                {!unavailable && unmatchedDocuments.map(([id, docs]) => {
+                  const reference = lotFromTitle(docs[0].title);
+                  const lotNumber = masterLotKey(activeProductKey, reference) === id ? reference : id.split('|')[1];
+                  const albaranNumber = docs.length === 1
+                    ? docs[0].title.match(/\bal(?:a)?bar[aá]n\s+([0-9][0-9/-]*)\s*$/i)?.[1] || ''
+                    : '';
+                  return (
+                    <details key={id} className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-900">
+                      <summary className="cursor-pointer font-bold">
+                        Lote {lotNumber} · Solo historial
+                      </summary>
+                      <p className="my-3 text-slate-600">
+                        Tenemos el albarán de este lote, pero el lote no figura en Canet. Puedes consultar los archivos y registrar daños aquí sin cambiar el stock.
+                      </p>
+                      <TraceabilityLotControl historical lot={{ productName: selectedProduct.label, lotNumber, albaranNumber }}
+                        actor={actor} docs={docs} update={albaranes.updateState} factor={selectedProduct.vialsPerBox}
+                        received={null} assembled={null} finished={false} exhausted={false} archived={false} />
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <button type="button" className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-semibold" onClick={() => {
+                          if (showGuidedLotPanel && !window.confirm('¿Reemplazar los datos del formulario abierto por los de este lote?')) return;
+                          setLotDraft({ ...emptyLotFormDraft(selectedProduct.label), lotNumber, albaranNumber });
+                          setLotProviderDrafts([emptyGuidedLotProviderDraft()]);
+                          setShowGuidedLotPanel(true);
+                          requestAnimationFrame(() => document.getElementById('new-trace-lot')?.scrollIntoView({ block: 'center' }));
+                        }}>Abrir formulario para crear el lote en Canet</button>
+                        <span className="text-xs text-slate-600">Solo se registrará cuando pulses «Crear lote».</span>
+                      </div>
+                    </details>
+                  );
+                })}
+              </fieldset>
+            </div>
+          )}
+        </section>
 
-              <div className="grid gap-3 lg:grid-cols-[0.9fr_1.1fr]">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-black uppercase tracking-widest text-slate-500">Proveedores usados en lotes</p>
-                    <h3 className="text-lg font-black text-slate-950">{selectedProduct.label}</h3>
-                  </div>
-                  <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-teal-700">{selectedProductSupplierSummary.length}</span>
-                </div>
-                <div className="mt-3 max-h-[360px] space-y-2 overflow-y-auto pr-1">
-                  {selectedProductSupplierSummary.map(({ supplier, lotNumbers, contributions }) => (
-                    <div key={supplier.id} className="rounded-xl border border-white bg-white p-3 shadow-sm">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-black text-slate-950">{supplier.name}</p>
-                          <p className="mt-0.5 text-xs font-semibold text-slate-500">{supplier.sanitaryRegister || 'Sin registro sanitario'} · {lotNumbers.size} lote(s)</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => selectSupplierForProduct(supplier.id)}
-                          className="shrink-0 rounded-lg border border-teal-200 bg-teal-50 px-2 py-1 text-xs font-black text-teal-800 hover:bg-teal-100"
-                        >
-                          Abrir
-                        </button>
-                      </div>
-                      <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2">
-                        <p className="text-xs font-black uppercase tracking-widest text-slate-500">Aportes registrados</p>
-                        <p className="text-sm font-bold text-slate-800">{Array.from(contributions).join(', ')}</p>
-                        <p className="text-xs font-semibold text-slate-500">Lotes: {Array.from(lotNumbers).join(', ')}</p>
-                      </div>
-                    </div>
-                  ))}
-                  {selectedProductSupplierSummary.length === 0 && (
-                    <div className="rounded-xl border border-dashed border-slate-300 bg-white p-5 text-center">
-                      <UserRound size={20} className="mx-auto text-slate-400" />
-                      <p className="mt-2 text-sm font-bold text-slate-600">Todavía no hay proveedores usados en lotes de este producto.</p>
-                      <p className="mt-1 text-xs font-semibold text-slate-500">Crea un lote y asocia uno o varios proveedores desde la bolsa general.</p>
-                    </div>
-                  )}
-                </div>
-              </div>
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+            <div>
+              <p className="text-xs font-black uppercase tracking-[0.2em] text-slate-500">Proveedores</p>
+              <h2 className="mt-1 text-xl font-black text-slate-950">Crear un proveedor</h2>
+              <p className="mt-1 text-sm font-semibold text-slate-600">
+                Da de alta proveedores una vez. Luego podrás asociarlos a uno o varios lotes dentro de cualquier producto.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowGuidedProviderPanel((prev) => !prev)}
+              className="inline-flex items-center justify-between gap-3 rounded-2xl border border-teal-200 bg-teal-50 px-4 py-3 text-left text-sm font-black text-teal-950 shadow-sm hover:bg-teal-100"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Building2 size={18} />
+                Crear proveedor
+              </span>
+              {showGuidedProviderPanel ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+            </button>
+          </div>
 
-              <div className="rounded-2xl border border-slate-200 bg-white p-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-black uppercase tracking-widest text-slate-500">Recepciones y lotes</p>
-                    <h3 className="text-lg font-black text-slate-950">Dossier documental del producto</h3>
-                  </div>
-                  <div className="text-right text-xs font-black text-slate-500">
-                    <p>{selectedProductLots.length} lote(s)</p>
-                    <p>{selectedProductDocumentCount} adjunto(s)</p>
-                  </div>
-                </div>
-                <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto pr-1">
-                  {selectedProductLots.map((lot) => {
-                    const supplierNames = Array.from(new Set(lot.entries.map((entry) => suppliers.find((supplier) => supplier.id === entry.supplierId)?.name).filter(Boolean))).join(', ') || '-';
-                    const albaranes = Array.from(new Set(lot.entries.map((entry) => entry.albaranNumber).filter(Boolean))).join(', ') || '-';
-                    const deliveryNoteQuantity = lot.entries.map((entry) => entry.deliveryNoteQuantity).filter(Boolean).join(', ') || '-';
-                    return (
-                      <div key={lot.id} className="rounded-2xl border border-teal-200 bg-teal-50/60 p-3">
-                        <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
-                          <div>
-                            <p className="text-[11px] font-black uppercase tracking-widest text-teal-700">Lote {lot.lotNumber}</p>
-                            <p className="text-sm font-black text-slate-950">{supplierNames}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => downloadLotPdf(lot)}
-                            className="inline-flex items-center justify-center gap-2 rounded-xl border border-teal-200 bg-white px-3 py-2 text-xs font-black text-teal-800 hover:bg-teal-50"
-                          >
-                            <Download size={14} />
-                            Descargar lote
-                          </button>
-                        </div>
-                        <div className="mt-3 grid gap-2 md:grid-cols-4">
-                          <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Albarán: {albaranes}</p>
-                          <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Cantidad albarán: {deliveryNoteQuantity} {selectedProductQuantityUnit}</p>
-                          <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Caducidad: {lot.expiryDate || '-'}</p>
-                          <p className="rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-600">Estado: {lot.status}</p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {selectedProductLots.length === 0 && (
-                    <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center">
-                      <FolderTree size={22} className="mx-auto text-slate-400" />
-                      <p className="mt-2 text-sm font-bold text-slate-600">Este producto todavía no tiene recepciones/lotes en el dossier.</p>
-                      <p className="mt-1 text-xs font-semibold text-slate-500">Usa “Dar de alta lote” cuando quieras crear la recepción documental.</p>
-                    </div>
-                  )}
+          {showGuidedProviderPanel && (
+            <div className="mt-3 rounded-2xl border border-teal-200 bg-teal-50/60 p-3">
+              <p className="text-xs font-black uppercase tracking-widest text-teal-700">Datos del proveedor</p>
+              <div className="mt-2 grid gap-2 md:grid-cols-4">
+                <input value={supplierDraft.name} onChange={(e) => updateSupplierDraft('name', e.target.value)} placeholder="Nombre proveedor" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <input value={supplierDraft.fiscalName} onChange={(e) => updateSupplierDraft('fiscalName', e.target.value)} placeholder="Razón social" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <input value={supplierDraft.taxId} onChange={(e) => updateSupplierDraft('taxId', e.target.value)} placeholder="NIF/CIF" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <input value={supplierDraft.sanitaryRegister} onChange={(e) => updateSupplierDraft('sanitaryRegister', e.target.value)} placeholder="Registro sanitario" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <input value={supplierDraft.phone} onChange={(e) => updateSupplierDraft('phone', e.target.value)} placeholder="Teléfono" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <input value={supplierDraft.email} onChange={(e) => updateSupplierDraft('email', e.target.value)} placeholder="Email" className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-semibold outline-none focus:border-teal-400" />
+                <textarea value={supplierDraft.address} onChange={(e) => updateSupplierDraft('address', e.target.value)} placeholder="Dirección" className="min-h-[40px] rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold outline-none focus:border-teal-400 md:col-span-2" />
+                <textarea value={supplierDraft.notes} onChange={(e) => updateSupplierDraft('notes', e.target.value)} placeholder="Notas del proveedor" className="min-h-[58px] rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold outline-none focus:border-teal-400 md:col-span-4" />
+                <div className="rounded-xl border border-slate-100 bg-white p-3 md:col-span-4">
+                  <p className="mb-2 text-xs font-black uppercase tracking-widest text-slate-500">Contrato Solaris con proveedor</p>
+                  <FileUploader
+                    folderPath="traceability/supplier-contracts"
+                    existingFiles={supplierDraft.contracts}
+                    onUploadComplete={(files) => setSupplierDraft((prev) => ({ ...prev, contracts: files }))}
+                    compact
+                    maxSizeMB={20}
+                  />
                 </div>
               </div>
-              </div>
+              <button type="button" onClick={addSupplier} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2 text-sm font-black text-white hover:bg-slate-800">
+                <Plus size={16} />
+                Crear proveedor
+              </button>
             </div>
           )}
         </section>

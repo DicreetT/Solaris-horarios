@@ -1,3 +1,4 @@
+import { useHiddenCanetLots } from '../hooks/useHiddenCanetLots';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { mergeInventoryDailyStates, stampInventoryDailyChanges } from '../utils/inventoryDailyMerge';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -673,6 +674,7 @@ function Dashboard() {
     const [calendarMonthDate, setCalendarMonthDate] = useState(new Date());
     const [calendarSelectedDate, setCalendarSelectedDate] = useState(new Date());
     const [requestsCalendarSelectedDate, setRequestsCalendarSelectedDate] = useState(new Date());
+    const hiddenCanetLot = useHiddenCanetLots();
     const [inventoryAlerts] = useSharedJsonState<InventoryAlertsSummary | null>(
         INVENTORY_ALERTS_KEY,
         null,
@@ -2832,27 +2834,27 @@ function Dashboard() {
     const potentialCriticalFromInventoryRaw = inventoryAlerts?.potentialCritical || [];
     const mountedVisualFromInventory = inventoryAlerts?.mountedVisual || [];
     const potentialVisualFromInventory = inventoryAlerts?.potentialVisual || [];
-    const globalStockByProductLotFromInventory = inventoryAlerts?.globalStockByProductLot || [];
-    const globalStockByProductLotBodegaFromInventory = inventoryAlerts?.globalStockByProductLotBodega || [];
+    const globalStockByProductLotFromInventory = (inventoryAlerts?.globalStockByProductLot || []).filter(row => !hiddenCanetLot(row));
+    const globalStockByProductLotBodegaFromInventory = (inventoryAlerts?.globalStockByProductLotBodega || []).filter(row => !hiddenCanetLot(row));
     const mountedCriticalDetailsFromInventory = inventoryAlerts?.mountedCriticalDetails || [];
     const potentialCriticalDetailsFromInventory = inventoryAlerts?.potentialCriticalDetails || [];
-    const caducityAlertsFromInventory = inventoryAlerts?.caducity || [];
+    const caducityAlertsFromInventory = (inventoryAlerts?.caducity || []).filter(row => !hiddenCanetLot(row));
     const potentialControlRowsFromInventory =
         (inventoryStockControlSnapshot?.potentialRows && inventoryStockControlSnapshot.potentialRows.length > 0)
             ? inventoryStockControlSnapshot.potentialRows
             : (inventoryAlerts?.potentialControlRows || []);
-    const potentialControlLotRowsFromInventory =
+    const potentialControlLotRowsFromInventory = (
         (inventoryStockControlSnapshot?.potentialLotRows && inventoryStockControlSnapshot.potentialLotRows.length > 0)
             ? inventoryStockControlSnapshot.potentialLotRows
-            : (inventoryAlerts?.potentialControlLotRows || []);
-    const canetHuarteControlRowsFromInventory =
+            : (inventoryAlerts?.potentialControlLotRows || [])).filter(row => !hiddenCanetLot(row));
+    const canetHuarteControlRowsFromInventory = (
         (inventoryStockControlSnapshot?.canetHuarteRows && inventoryStockControlSnapshot.canetHuarteRows.length > 0)
             ? inventoryStockControlSnapshot.canetHuarteRows
-            : (inventoryAlerts?.canetHuarteControlRows || []);
-    const canetControlRowsFromInventory =
+            : (inventoryAlerts?.canetHuarteControlRows || [])).filter(row => !hiddenCanetLot(row));
+    const canetControlRowsFromInventory = (
         (inventoryStockControlSnapshot?.canetRows && inventoryStockControlSnapshot.canetRows.length > 0)
             ? inventoryStockControlSnapshot.canetRows
-            : (inventoryAlerts?.canetControlRows || []);
+            : (inventoryAlerts?.canetControlRows || [])).filter(row => !hiddenCanetLot(row));
     const potentialControlCriticalRows = useMemo(
         () =>
             potentialControlRowsFromInventory
@@ -3131,6 +3133,7 @@ function Dashboard() {
         }
         const map = new Map<string, number>();
         canetMovementsEffectiveSource.forEach((m: any) => {
+            if (hiddenCanetLot(m)) return;
             const producto = productKey(m?.producto);
             const lote = clean(m?.lote);
             const bodega = clean(m?.bodega) || 'Canet';
@@ -3146,7 +3149,7 @@ function Dashboard() {
                 return { producto, lote, bodega, stockTotal: Math.max(0, toNum(stockTotal)) };
             })
             .filter((row) => row.stockTotal > 0);
-    }, [dailyControlCanetMovementsOverride, globalStockByProductLotBodegaFromInventory, canetMovementsEffectiveSource]);
+    }, [dailyControlCanetMovementsOverride, globalStockByProductLotBodegaFromInventory, canetMovementsEffectiveSource, hiddenCanetLot]);
     const canetTopLots = useMemo(() => {
         const byProductLot = new Map<string, number>();
         canetStockRowsWithBodega.forEach((row) => {
@@ -3459,7 +3462,7 @@ function Dashboard() {
                                 {(['producto', 'lote', 'bodega', 'lunaris', 'physical'] as Array<keyof DailyManualStockRow>).map((field) => (
                                     <td key={`${row.id}-${String(field)}`} className="px-2 py-2">
                                         <input
-                                            value={clean(row[field])}
+                                            value={String(row[field] ?? '')}
                                             onChange={(e) => updateManualStockCell(row.id, field, e.target.value)}
                                             className="h-8 w-24 rounded-lg border border-slate-200 px-2 text-xs font-bold outline-none focus:border-teal-400"
                                         />

@@ -126,3 +126,32 @@ test('calendar editor respects intentional empty fields and deleted tables inste
  assert.deepEqual(result.manualTables.stock,[]);
  assert.equal(result.manualSections.shipments,'New line \n');
 });
+
+test('the most recent edit of the same cell survives a delayed older save and reload', () => {
+ const base=state();
+ const old=edit(base,'09',r=>{r.manualTables.stock[0].zoho='113';r.notes='Nota anterior'});
+ const newer=edit(base,'10',r=>{r.manualTables.stock[0].zoho='114'});
+ for (const saved of [merge(old,newer),merge(newer,old)]) {
+  const reloaded=merge(JSON.parse(JSON.stringify(saved)),old).reports[0];
+  assert.equal(reloaded.manualTables.stock[0].zoho,'114');
+  assert.equal(reloaded.notes,'Nota anterior');
+ }
+});
+
+test('traceability retains independent lot edits and a corrected damage alongside another incident', () => {
+ const {stampInventoryFields,mergeInventoryFields}=load('src/utils/inventoryDailyMerge.ts');
+ const base={_fieldVersionBase:'2026-11-05T07:00:00Z',lots:[{id:'a37',albaranNumber:'',processNotes:''}],
+   products:[{id:'sv',tags:[{id:'viales',documents:[{id:'doc',damageHistory:[{id:'first',quantity:15,kind:'origen'}]}]}]}]};
+ const history=s=>s.products[0].tags[0].documents[0].damageHistory;
+ const a=structuredClone(base), b=structuredClone(base);
+ a.lots[0].albaranNumber='F100';
+ history(a)[0].quantity=14;
+ b.lots[0].processNotes='Revisado';
+ history(b).push({id:'second',quantity:2,kind:'envio'});
+ const first=stampInventoryFields(base,a), second=stampInventoryFields(base,b);
+ for(const saved of [mergeInventoryFields(first,second),mergeInventoryFields(second,first)]){
+  const read=mergeInventoryFields(JSON.parse(JSON.stringify(saved)),base);
+  assert.deepEqual(read.lots[0],{id:'a37',albaranNumber:'F100',processNotes:'Revisado'});
+  assert.deepEqual(history(read),[{id:'first',quantity:14,kind:'origen'},{id:'second',quantity:2,kind:'envio'}]);
+ }
+});

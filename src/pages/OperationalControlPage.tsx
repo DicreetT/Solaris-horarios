@@ -1,3 +1,4 @@
+import { boxFactor, productKey as traceProductKey, vialCount } from '../utils/traceability';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -316,6 +317,7 @@ type HuarteVisualStockByLotCache = {
 };
 
 type LotAssemblyFinalizationEntry = {
+  cajas_buenas?: number;
   id: string;
   producto: string;
   lote: string;
@@ -418,7 +420,7 @@ const operationalProductCode = (value: unknown) => {
   const raw = String(value || '').trim();
   if (!raw) return '';
   const normalized = normalize(raw);
-  return PRODUCT_CODE_BY_LABEL.get(normalized) || PRODUCT_CODE_BY_LABEL.get(productLookupKey(raw)) || raw.toUpperCase();
+  return PRODUCT_CODE_BY_LABEL.get(normalized) || PRODUCT_CODE_BY_LABEL.get(productLookupKey(raw)) || traceProductKey(raw);
 };
 
 const operationalLotCode = (value: unknown) => {
@@ -2489,7 +2491,7 @@ export default function OperationalControlPage() {
         const documentLotHints = tagDocuments
           .map((document: any) => document?.title)
           .filter(Boolean);
-        const pushDamage = (damage: any, document?: { id?: string; title?: string; createdAt?: string }) => {
+        const pushDamage = (damage: any, document?: { id?: string; title?: string; createdAt?: string; traceLotKey?: string }) => {
           const quantity = Math.abs(numberFromControlValue(damage?.quantity ?? damage?.cantidad ?? damage?.amount ?? damage?.qty) || 0);
           if (quantity <= 0) return;
           const id = String(damage?.id || `${product.id}-${tag.id}-${document?.id || 'tag'}-${rows.length}`).trim();
@@ -2499,9 +2501,10 @@ export default function OperationalControlPage() {
           const lot = [
             damage?.lote,
             damage?.lot,
+            document?.traceLotKey?.split('|')[1],
+            document?.title,
             tagLot,
             comment,
-            document?.title,
             ...documentLotHints,
           ].find((candidate) => isLikelyOperationalLotCode(operationalLotCodeFromText(candidate)));
           const normalizedLot = lot
@@ -2574,7 +2577,7 @@ export default function OperationalControlPage() {
     return Array.from(map.values())
       .map((row) => {
         const meta = productMetaByCode.get(row.product) || { mode: 'DIRECTO', vialsPerBox: 0 };
-        const divisor = meta.mode === 'ENSAMBLAJE' && meta.vialsPerBox > 0 ? meta.vialsPerBox : 1;
+        const divisor = boxFactor(row.product, meta.vialsPerBox) || 1;
         return {
           ...row,
           originBoxes: row.origin / divisor,
@@ -2627,8 +2630,9 @@ export default function OperationalControlPage() {
       lot: string;
       finalizedAt: string;
       finalizedBy: string;
+      goodBoxes?: number;
     }>();
-    const upsert = (productRaw: unknown, lotRaw: unknown, finalizedRaw: unknown, finalizedAtRaw: unknown, finalizedByRaw: unknown) => {
+    const upsert = (productRaw: unknown, lotRaw: unknown, finalizedRaw: unknown, finalizedAtRaw: unknown, finalizedByRaw: unknown, goodBoxes?: number) => {
       if (!normalizeAssemblyFinalized(finalizedRaw)) return;
       const product = operationalProductCode(productRaw);
       const lot = operationalLotCode(lotRaw);
@@ -2641,14 +2645,17 @@ export default function OperationalControlPage() {
           product,
           lot,
           finalizedAt,
+          goodBoxes,
           finalizedBy: String(finalizedByRaw || '').trim(),
         });
       }
     };
     (Array.isArray(lotAssemblyFinalizations) ? lotAssemblyFinalizations : []).forEach((entry) => {
-      upsert(entry.producto, entry.lote, entry.ensamblaje_finalizado, entry.updatedAt, entry.updatedBy);
+      upsert(entry.producto, entry.lote, entry.ensamblaje_finalizado, entry.updatedAt, entry.updatedBy, entry.cajas_buenas);
     });
     (Array.isArray(canetLotes) ? canetLotes : []).forEach((lot) => {
+      if (lotAssemblyFinalizations.some(entry => operationalProductCode(entry.producto) === operationalProductCode(lot.producto)
+        && operationalLotCode(entry.lote) === operationalLotCode(lot.lote))) return;
       upsert(
         lot.producto,
         lot.lote,
@@ -2692,22 +2699,19 @@ export default function OperationalControlPage() {
         const meta = productMetaByCode.get(finalized.product) || { mode: 'DIRECTO', vialsPerBox: 0 };
         const traceLot = findMatchingTraceLot(finalized.product, finalized.lot);
         const masterLot = findMatchingMasterLot(finalized.product, finalized.lot);
-        const albaranQuantity = numberFromControlValue(
+        const albaranQuantity = vialCount(
           traceLot?.deliveryNoteQuantity
           || traceLot?.quantity
           || traceLot?.entries?.find((entry) => entry.deliveryNoteQuantity)?.deliveryNoteQuantity
           || (masterLot as any)?.viales_recibidos,
         );
-        const albaranBoxes = meta.mode === 'ENSAMBLAJE' && meta.vialsPerBox > 0 && albaranQuantity > 0
-          ? albaranQuantity / meta.vialsPerBox
-          : numberFromControlValue(traceLot?.calculatedBoxes) || albaranQuantity;
-        const assembled = accumulatedFor(finalized.product, finalized.lot);
+        const damageDivisor = boxFactor(finalized.product, meta.vialsPerBox) || 1;
+        const albaranBoxes = Math.floor(albaranQuantity / damageDivisor);
+        const assembled = finalized.goodBoxes ?? accumulatedFor(finalized.product, finalized.lot);
         const damage = findDamage(finalized.product, finalized.lot);
-        const damagedAsOutputUnits = meta.mode === 'ENSAMBLAJE' && meta.vialsPerBox > 0
-          ? damage.total / meta.vialsPerBox
-          : damage.total;
-        const damageDivisor = meta.mode === 'ENSAMBLAJE' && meta.vialsPerBox > 0 ? meta.vialsPerBox : 1;
-        const albaranDifference = albaranBoxes - assembled - damagedAsOutputUnits;
+        const damagedAsOutputUnits = damage.total / damageDivisor;
+        // The operator enters good boxes. Shipping losses occur after assembly.
+        const albaranDifference = (albaranQuantity - damage.canetOrigin - damage.huarteOrigin) / damageDivisor - assembled;
         return {
           ...finalized,
           albaranQuantity,

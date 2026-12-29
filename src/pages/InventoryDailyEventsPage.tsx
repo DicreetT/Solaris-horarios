@@ -1,3 +1,4 @@
+import { useInventoryDeliveries, PendingDeliveries, DailyShipments } from '../components/InventoryDeliveries';
 import { InventoryDailyRecovery } from '../components/InventoryDailyRecovery';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import React, { useMemo, useState } from 'react';
@@ -617,6 +618,7 @@ export default function InventoryDailyEventsPage() {
     inventorySnapshot,
     dispatchArchive,
     archiveLoading,
+    archiveSync,
     createEventForDate,
     createFreshEventForDate,
     deleteEventForDate,
@@ -678,6 +680,16 @@ export default function InventoryDailyEventsPage() {
   };
 
   const tables = currentReport?.manualTables || {};
+  const tracking = useInventoryDeliveries(currentUser?.id, dispatchArchive, reports);
+  const shipments = tracking.items.filter(item => item.dateKey === selectedDateKey);
+  const deliveryLoading = loading || archiveLoading || tracking.queueLoading || tracking.loading;
+  const deliveryError = !!(archiveSync.syncError || persistence.syncError || tracking.queueSync.syncError || tracking.save.syncError || tracking.save.error);
+  const retryDeliveries = () => {
+    archiveSync.refresh();
+    persistence.refresh();
+    tracking.queueSync.refresh();
+    tracking.save.refresh();
+  };
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 px-4 py-6 lg:px-8">
@@ -743,7 +755,10 @@ export default function InventoryDailyEventsPage() {
       </section>
 
       <div className="sticky top-16 z-20 bg-white shadow-sm">
-        <SharedSaveStatus persistence={persistence} />
+        {(tracking.save.status === 'idle' || persistence.status !== 'idle' || persistence.syncError) &&
+          <SharedSaveStatus persistence={persistence} />}
+        {(tracking.save.status !== 'idle' || tracking.save.syncError) &&
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-800">Entregas<SharedSaveStatus persistence={tracking.save} /></div>}
         {updateNotice?.date === selectedDateKey && !persistence.syncError && persistence.status !== 'saving' && persistence.status !== 'error' && (
           <p role={updateNotice.error ? 'alert' : 'status'} className={classNames('px-3 py-2 text-sm font-bold', updateNotice.error ? 'text-amber-900' : 'text-teal-800')}>
             {updateNotice.message}
@@ -794,6 +809,8 @@ export default function InventoryDailyEventsPage() {
         </div>
       </details>
 
+      <PendingDeliveries tracking={tracking} today={todayKey} busy={deliveryLoading} error={deliveryError} retry={retryDeliveries} />
+
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -809,16 +826,19 @@ export default function InventoryDailyEventsPage() {
         </div>
 
         {!currentReport ? (
-          <div className="mt-5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-sm font-semibold text-slate-600">
+          <div className="mt-5 space-y-3">
+          <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-sm font-semibold text-slate-600">
             {loading ? 'Cargando control…' : persistence.syncError ? 'Esperando conexión para cargar el control de esta fecha.' : 'No hay control para esta fecha todavía. Crea el control para cargar la plantilla y activar las tres revisiones.'}
+          </div>
+          {shipments.length > 0 && <DailyShipments key={selectedDateKey} items={shipments} tracking={tracking} />}
           </div>
         ) : (
           <div className="mt-5 space-y-5">
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="rounded-xl border border-slate-100 bg-slate-50 p-4">
                 <Truck className="text-teal-700" size={20} />
-                <p className="mt-3 text-2xl font-black text-slate-950">{tables.shipments?.length || 0}</p>
-                <p className="text-xs font-black uppercase tracking-wide text-slate-500">Ventas/envíos</p>
+                <p className="mt-3 text-2xl font-black text-slate-950">{shipments.filter(item => !item.manual && !tracking.receipts[item.key]?.received).length}</p>
+                <p className="text-xs font-black uppercase tracking-wide text-slate-500">Envíos pendientes del día</p>
               </div>
               <div className="rounded-xl border border-slate-100 bg-slate-50 p-4">
                 <Boxes className="text-teal-700" size={20} />
@@ -836,14 +856,9 @@ export default function InventoryDailyEventsPage() {
 
             <InventoryWorkflowPanel report={currentReport} stockRows={stockRows} />
 
+            <DailyShipments key={selectedDateKey} items={shipments} tracking={tracking}
+              onChange={(updater, dispatchRow) => updateManualTable(selectedDateKey, 'shipments', updater, dispatchRow)} />
             <div className="grid gap-3 xl:grid-cols-2">
-              <SimpleTable
-                title="Ventas / envíos"
-                rows={tables.shipments || []}
-                empty="Sin ventas/envíos registrados para esta fecha."
-                addLabel="Fila"
-                onChange={(rows) => updateManualTable(selectedDateKey, 'shipments', rows)}
-              />
               <SimpleTable
                 title="Traspasos"
                 rows={tables.transfers || []}

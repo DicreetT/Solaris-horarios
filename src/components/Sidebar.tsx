@@ -2,7 +2,6 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
-    AlertCircle,
     AtSign,
     CheckSquare,
     BookOpen,
@@ -124,7 +123,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         stockAreaSidebarItem,
         traceabilitySidebarItem,
         { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
-        { path: '/albaranes', label: 'Incidencias producto/lote', icon: AlertCircle },
         { path: '/despachos', label: 'Despachos', icon: Truck },
         {
             path: '/facturacion?tab=cash',
