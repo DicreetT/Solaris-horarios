@@ -69,6 +69,7 @@ const report=()=>database.get(key).payload.reports[0];
   await page.goto(origin+'/eventos-inventario');
   await expect(page.getByRole('heading',{name:'Controles diarios de inventario',exact:true})).toBeVisible();
   await expect(page.getByRole('button',{name:'Evento diario inventario',exact:true})).toHaveCount(1);
+  await expect(page.getByRole('button',{name:'Control operativo',exact:true})).toHaveCount(1);
   await expect(page.getByLabel('Zoho · stock1',{exact:true})).toHaveValue('');
  }
  console.log(`PASS: all ${activeUsers.length} active users can open the shared inventory from one sidebar entry`);

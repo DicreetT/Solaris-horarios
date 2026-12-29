@@ -16,6 +16,7 @@ import {
     ChevronRight,
     Clock,
     ClipboardCheck,
+    ClipboardList,
     FolderKanban,
     Inbox,
     MessageSquareText,
@@ -68,6 +69,7 @@ const traceabilitySidebarItem: RoleSidebarItem = {
 const commonRoleItems: RoleSidebarItem[] = [
     { path: '/inicio-roles', label: 'Mi espacio', icon: PanelsTopLeft },
     { path: '/eventos-inventario', label: 'Evento diario inventario', icon: CalendarClock },
+    { path: '/control-operativo', label: 'Control operativo', icon: ClipboardList },
     { path: '/checklist', label: 'Checklist diario', icon: ClipboardCheck },
     { path: '/tasks', label: 'Tareas', icon: CheckSquare },
     { path: '/mentions', label: 'Menciones para mí', icon: AtSign },
@@ -112,7 +114,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
     itzi: [
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         { path: '/despachos', label: 'Despachos', icon: Truck },
-        { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/formacion-ventas?view=commercial', label: 'Cuaderno comercial', icon: MessageSquareText },
         { path: '/formacion-ventas?view=faqs', label: 'Preguntas frecuentes', icon: BookOpen },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
@@ -122,7 +123,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         stockAreaSidebarItem,
         traceabilitySidebarItem,
-        { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/despachos', label: 'Despachos', icon: Truck },
         {
             path: '/facturacion?tab=cash',
@@ -136,7 +136,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/time-tracking?view=vacations', label: 'Vacaciones del equipo', icon: CalendarClock,
             isActive: (pathname, search) => pathname === '/time-tracking' && new URLSearchParams(search).get('view') === 'vacations' },
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
-        { path: '/control-operativo', label: 'Control operativo', icon: ClipboardCheck },
         { path: '/facturacion', label: 'Facturación', icon: ReceiptText },
         { path: '/finanzas-operativas?view=informes', label: 'Informes', icon: FileText },
         { path: '/finanzas-operativas?view=costes', label: 'Proyectos costes', icon: BriefcaseBusiness },
