@@ -1,3 +1,5 @@
+import { isConfirmed, loadReviews, matchesValues, needsReview, ReviewConflict, saveReview, type LotReview, type ReferenceChoice } from './lotReviews';
+export { isConfirmed } from './lotReviews';
 import seed from '../data/inventory_seed.json';
 import { supabase } from '../lib/supabase';
 import { INVENTORY_MOVEMENT_COLUMNS, type InventoryMovementRow } from '../hooks/useInventoryMovementsDB';
@@ -34,6 +36,7 @@ export const columns = ['Stock', 'Trazabilidad', 'Evento diario', 'C. operativo'
 type Value = number | 'Sin datos' | null;
 type Cells = [stock: Value, trace: Value, daily?: Value, control?: Value, panel?: Value, documents?: Value];
 export type ComparisonRow = {
+  lastReview?: LotReview;
   name: string; cells: Value[]; note: string; status: 'Difiere' | 'Falta dato' | 'Coincide' | 'Sin cruce';
 };
 export const formatValue = (x: Value) => typeof x === 'number' ? x.toLocaleString('de-DE') : x ?? '—';
@@ -49,7 +52,7 @@ function comparisonRow(name: string, values: Cells, note = ''): ComparisonRow {
     : numbers.length > 1 ? 'Coincide' : 'Sin cruce';
   return { name, cells, note, status };
 }
-export const needsReview = (r: ComparisonRow) => r.status === 'Difiere' || r.status === 'Falta dato';
+
 
 // No se montan las páginas de inventario ni sus tareas de reparación. La paginación
 // por id evita repetir movimientos si entra una venta durante la consulta.
@@ -88,7 +91,7 @@ export async function loadComparison(signal: AbortSignal) {
   if (!Array.isArray(sources.lots) || !Array.isArray(sources.dossier?.lots) || !Array.isArray(sources.documents?.products)) {
     throw new Error('Faltan datos de lotes, trazabilidad o albaranes. No se ha generado una comparativa parcial.');
   }
-  return compareLots(sources, canet, huarte, new Date());
+  return loadReviews(compareLots(sources, canet, huarte, new Date()), signal);
 }
 
 export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: InventoryMovementRow[], date: Date) {
@@ -217,6 +220,18 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
 }
 export type Comparison = ReturnType<typeof compareLots>;
 
+export async function confirmComparison(
+  report: Comparison, lotId: string, row: ComparisonRow, choice: ReferenceChoice | null,
+  actor: Parameters<typeof saveReview>[4],
+) {
+  // A tab may have been open all day. Compare against freshly read sources before recording the decision.
+  const current = await loadComparison(AbortSignal.timeout(60000));
+  const latest = current.lots.find(lot => lot.id === lotId)?.rows.find(item => item.name === row.name);
+  if (current.day !== report.day || !latest || latest.status !== 'Difiere' ||
+    !matchesValues(row.cells, latest) || row.lastReview?.id !== latest.lastReview?.id) throw new ReviewConflict();
+  return saveReview(current, lotId, latest, choice, actor);
+}
+
 export function comparisonTime(date: Date) {
   return date.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
 }
@@ -226,24 +241,37 @@ export async function downloadComparison(report: Comparison) {
   const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
   const width = pdf.internal.pageSize.getWidth(), height = pdf.internal.pageSize.getHeight();
   const review = report.lots.filter(lot => lot.review);
-  const rows = review.flatMap(lot => lot.rows.filter(needsReview).map(r => [
-    lot.label + (lot.archived ? ' (archivado)' : ''), r.name, ...r.cells.map(formatValue), r.status,
-  ]));
-  const differences = rows.filter(row => row[row.length - 1] === 'Difiere').length;
+  const items = report.lots.flatMap(lot => lot.rows.filter(r => needsReview(r) || isConfirmed(r))
+    .map(row => ({ lot, row })));
+  const rows = items.map(({ lot, row }) => {
+    const choice = isConfirmed(row) ? row.lastReview.choice : null;
+    return [
+      lot.label + (lot.archived ? ' (archivado)' : ''), row.name, ...row.cells.map(formatValue),
+      choice ? 'Verificada' : row.status,
+      choice ? formatValue(choice.value) + ' · ' + choice.source : '—',
+    ];
+  });
+  const differences = items.filter(({row}) => !isConfirmed(row) && row.status === 'Difiere').length;
+  const confirmed = items.filter(({row}) => isConfirmed(row)).length;
   pdf.setProperties({ title: 'Lunaris · Diferencias por lote · ' + report.day });
   autoTable(pdf, {
-    head: [['Producto · Lote', 'Concepto', ...columns, 'Resultado']],
+    head: [['Producto · Lote', 'Concepto', ...columns, 'Resultado', 'Referencia']],
     body: rows,
     margin: { left: 28, right: 28, top: 91, bottom: 60 },
     rowPageBreak: 'avoid',
     styles: { font: 'helvetica', fontSize: 9, cellPadding: 6, halign: 'right', valign: 'middle', textColor: '#153348' },
     headStyles: { fillColor: '#153348', textColor: '#ffffff' },
-    columnStyles: { 0: { halign: 'left', cellWidth: 130, fontStyle: 'bold' }, 1: { halign: 'left', cellWidth: 136 } },
+    columnStyles: { 0: { halign: 'left', cellWidth: 113, fontStyle: 'bold' }, 1: { halign: 'left', cellWidth: 113 } },
     alternateRowStyles: { fillColor: '#f0f6f8' },
     didParseCell({ section, cell, column }) {
       if (column.index <= 1) cell.styles.halign = 'left';
       if (section !== 'body' || column.index !== 8) return;
       cell.styles.fontStyle = 'bold';
+      if (cell.raw === 'Verificada') {
+        cell.styles.textColor = '#115e59';
+        cell.styles.fillColor = '#ccfbf1';
+        return;
+      }
       cell.styles.textColor = cell.raw === 'Difiere' ? '#9e342b' : '#855209';
       cell.styles.fillColor = cell.raw === 'Difiere' ? '#ffe5de' : '#fff1cf';
     },
@@ -256,10 +284,15 @@ export async function downloadComparison(report: Comparison) {
     pdf.text(comparisonTime(report.date), width - 28, 27, { align: 'right' });
     pdf.setFontSize(19).setTextColor('#153348').text('Diferencias por lote', 28, 52);
     pdf.setFontSize(10).setFont('helvetica', 'normal');
-    pdf.text(review.length + ' de ' + report.lots.length + ' lotes para revisar     ·     ' + differences + ' diferencias     ·     ' +
-      (rows.length - differences) + ' filas con datos pendientes', 28, 73);
+    const missing = rows.length - differences - confirmed;
+    pdf.text([
+      review.length + ' de ' + report.lots.length + ' lotes para revisar',
+      differences + (differences === 1 ? ' diferencia pendiente' : ' diferencias pendientes'),
+      missing + (missing === 1 ? ' fila sin datos' : ' filas sin datos'),
+      confirmed + (confirmed === 1 ? ' referencia verificada' : ' referencias verificadas'),
+    ].join('     ·     '), 28, 73);
     pdf.setFontSize(9).setTextColor('#435e73');
-    pdf.text('— Sin valor comparable en esa pantalla. «Sin datos» indica una cantidad pendiente. Solo se muestran filas para revisar.', 28, height - 34);
+    pdf.text('— Sin valor comparable en esa pantalla. «Sin datos» indica una cantidad pendiente. La referencia verificada no altera el inventario.', 28, height - 34);
     pdf.text([report.daily ? 'Evento diario de hoy (Lunaris)' : 'Sin evento diario de hoy', 'Control operativo del mes en curso',
       report.hasPanel ? 'Últimos datos publicados del panel' : 'Sin datos del panel'].join('   ·   '), 28, height - 19);
     pdf.text(page + ' / ' + pages, width - 28, height - 19, { align: 'right' });
