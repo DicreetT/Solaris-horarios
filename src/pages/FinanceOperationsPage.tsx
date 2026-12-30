@@ -1,8 +1,10 @@
+import { LotComparison } from '../components/LotComparison';
 import { OperationalFinalReport } from '../components/OperationalReportActions';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BriefcaseBusiness,
   CalendarDays,
+  ChevronDown,
   CheckCircle2,
   FileText,
   Megaphone,
@@ -481,6 +483,7 @@ export default function FinanceOperationsPage() {
     setSearchParams({ view });
   };
 
+  const adminReports = activeView === 'informes' && effectiveUser?.isAdmin;
   const metricCards = isOperationsContext
     ? [
       { icon: Tags, label: 'Promos activas', value: String(promotionCounts.active || 0), tone: 'emerald' as const },
@@ -505,7 +508,9 @@ export default function FinanceOperationsPage() {
             </p>
             <h1 className="mt-2 text-3xl font-black text-slate-950">{viewTitle(activeView)}</h1>
             <p className="mt-2 max-w-3xl text-sm font-semibold text-slate-600">
-              {isOperationsContext
+              {adminReports
+                ? 'Compara el inventario de hoy o elige un mes para consultar el cierre de Control operativo y los informes del equipo.'
+                : isOperationsContext
                 ? 'Este espacio muestra solo promociones y los informes propios de Esteban: Sistemas / Analytics y Operaciones / Proyectos.'
                 : 'Promociones e informes viven separados. Las promociones nacen como proyectos tipo Cupón / Promoción; los informes son registros mensuales o de área.'}
             </p>
@@ -528,11 +533,11 @@ export default function FinanceOperationsPage() {
         </div>
       </header>
 
-      <section className="grid gap-4 md:grid-cols-4">
+      {!adminReports && <section className="grid gap-4 md:grid-cols-4">
         {metricCards.map((metric) => (
           <MetricCard key={metric.label} icon={metric.icon} label={metric.label} value={metric.value} tone={metric.tone} />
         ))}
-      </section>
+      </section>}
 
       {activeView === 'promociones' && (
         <PromotionsView
@@ -547,8 +552,18 @@ export default function FinanceOperationsPage() {
         />
       )}
 
-      {activeView === 'informes' && effectiveUser?.isAdmin && (
-        <OperationalFinalReport monthKey={monthKey} userId={effectiveUserId} />
+      {adminReports && (
+        <>
+          <LotComparison />
+          <div className="space-y-3">
+            <label className="flex flex-wrap items-center gap-3 text-base font-black text-slate-900">
+              <CalendarDays size={18} /> Mes de los informes
+              <input aria-label="Mes de los informes" type="month" value={monthKey} onChange={event => setMonthKey(event.target.value || currentMonthKey())}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold" />
+            </label>
+            <OperationalFinalReport monthKey={monthKey} userId={effectiveUserId} />
+          </div>
+        </>
       )}
 
       {activeView === 'informes' && isOperationsContext && (
@@ -597,6 +612,7 @@ export default function FinanceOperationsPage() {
           handleGenerateAreaReport={handleGenerateAreaReport}
           reportTypes={isFinanceContext ? HEIDY_REPORT_TYPES : REPORT_TYPES}
           requiredReportTypes={isFinanceContext ? HEIDY_REPORT_TYPES : undefined}
+          collapseUpload={adminReports}
           isFinanceContext={isFinanceContext}
         />
       )}
@@ -1289,6 +1305,7 @@ function ReportsView({
   reportTypes = REPORT_TYPES,
   requiredReportTypes,
   isFinanceContext = false,
+  collapseUpload = false,
 }: {
   monthKey: string;
   setMonthKey: (value: string) => void;
@@ -1300,6 +1317,7 @@ function ReportsView({
   reportTypes?: ReadonlyArray<{ key: ReportType; label: string }>;
   requiredReportTypes?: ReadonlyArray<{ key: ReportType; label: string }>;
   isFinanceContext?: boolean;
+  collapseUpload?: boolean;
 }) {
   useEffect(() => {
     if (!reportTypes.some((type) => type.key === reportDraft.reportType)) {
@@ -1307,13 +1325,14 @@ function ReportsView({
     }
   }, [reportDraft.reportType, reportTypes, setReportDraft]);
 
-  return (
-    <section className="grid gap-6 xl:grid-cols-[420px_minmax(0,1fr)]">
+  const upload = (
       <form onSubmit={handleSaveReport} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        {!collapseUpload && (
         <div className="flex items-center gap-2">
           <ReceiptText size={18} className="text-violet-700" />
           <h2 className="text-xl font-black text-slate-950">{isFinanceContext ? 'Informes de Heidy' : 'Subir informe'}</h2>
         </div>
+        )}
         <p className="mt-1 text-sm font-semibold text-slate-500">
           {isFinanceContext
             ? 'Sube los tres informes financieros del mes. Al guardarlos, aparecen tambien en la vista de informes de Direccion.'
@@ -1338,7 +1357,7 @@ function ReportsView({
           </div>
         )}
         <div className="mt-4 space-y-3">
-          <input type="month" value={monthKey} onChange={(event) => setMonthKey(event.target.value || currentMonthKey())} className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold" />
+          {!collapseUpload && <input type="month" value={monthKey} onChange={(event) => setMonthKey(event.target.value || currentMonthKey())} className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold" />}
           <input value={reportDraft.title} onChange={(event) => setReportDraft((prev) => ({ ...prev, title: event.target.value }))} placeholder="Título del informe" className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold" />
           <select value={reportDraft.reportType} onChange={(event) => setReportDraft((prev) => ({ ...prev, reportType: event.target.value as typeof REPORT_TYPES[number]['key'] }))} className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold">
             {reportTypes.map((type) => <option key={type.key} value={type.key}>{type.label}</option>)}
@@ -1361,6 +1380,18 @@ function ReportsView({
           )}
         </div>
       </form>
+  );
+  return (
+    <section className={collapseUpload ? 'space-y-4' : 'grid gap-6 xl:grid-cols-[420px_minmax(0,1fr)]'}>
+      {collapseUpload ? (
+        <details className="group rounded-2xl border border-slate-200 bg-white">
+          <summary className="flex cursor-pointer list-none items-center gap-2 p-4 font-bold text-slate-800">
+            <ReceiptText size={18} className="text-violet-700" /> Subir informe
+            <ChevronDown size={18} className="ml-auto group-open:rotate-180" />
+          </summary>
+          {upload}
+        </details>
+      ) : upload}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <h2 className="text-xl font-black text-slate-950">Informes de {monthKey}</h2>

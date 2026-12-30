@@ -28,7 +28,7 @@ export type InventoryMovementRow = {
     motivo?: string;
 };
 
-const INVENTORY_MOVEMENT_COLUMNS = [
+export const INVENTORY_MOVEMENT_COLUMNS = [
     'id',
     'inventory_id',
     'fecha',

@@ -211,6 +211,84 @@ async function testReports(openUser) {
   console.log('PASS: nine cards, common close, monthly PDF, reload, report period, stale report');
 }
 
+async function testComparison(openUser) {
+  const page = await openUser('Thalia');
+  const date = new Date();
+  const day = [date.getFullYear(),date.getMonth()+1,date.getDate()].map(x=>String(x).padStart(2,'0')).join('-');
+  const lots = [
+    {producto:'SV',lote:'2606A37',estado:'ACTIVO'},
+    {producto:'AV',lote:'2606A07',estado:'ACTIVO'},
+    {producto:'ENT',lote:'2610A22',estado:'ACTIVO'},
+    {producto:'RG',lote:'2603A08',estado:'ACTIVO'},
+  ];
+  put('inventory_canet_lotes_v1',lots);
+  put('traceability_dossier_v1',{lots:lots.map((l,i)=>({productName:l.producto,lotNumber:l.lote,deliveryNoteQuantity:['1015','120','','60'][i]}))});
+  put('albaranes_state_v1',{products:[{id:'p',name:'Solar Vital',tags:[{id:'tag',documents:[{id:'doc',title:'Lote 2606A37',traceLotKey:'SV|2606A37',damageHistory:[{id:'d',quantity:15,kind:'origen'}]}]}]}]});
+  put('inventory_stock_control_snapshot_v1',{
+    canetVisibleStockRows:lots.map((l,i)=>({...l,bodega:'CANET',stock:[40,100,2,60][i]})),
+    potentialLotRows:lots.map((l,i)=>({...l,salidas:[40,100,2,60][i],potencialCajas:[10,25,0,0][i],viales:[1015,120,0,60][i]})),
+  });
+  const manual = 'stock.SV · 2606A37 · CANET.Stock Lunaris';
+  put(key,{records:[{year:date.getFullYear(),month:date.getMonth()+1,process:'inventario_stock',fields:{__manualOverrideKeys: JSON.stringify([manual]),[manual]:'41'}}]});
+  put('daily_inventory_control_events_v1',{reports:[{dateKey:day,manualTables:{stock:[
+    {...lots[0],bodega:'CANET',lunaris:'40'}, {...lots[0],bodega:'HUARTE',lunaris:'7'}, {...lots[2],lunaris:''}
+  ]}}]});
+  movements.splice(0,movements.length,...lots.map((l,i)=>({...l,inventory_id:'canet',id:i+1,fecha:day,bodega:'CANET',cantidad:[40,100,2,60][i],signo:1,tipo_movimiento:'Ensamblaje España',afecta_stock:'SI'})));
+  await page.goto(origin+'/finanzas-operativas?view=informes');
+  const launch = page.getByRole('button',{name:'Generar comparativa'});
+  await expect(launch).toBeVisible({timeout:15000});
+  const uploader = page.getByPlaceholder('Título del informe');
+  await expect(uploader).toBeHidden();
+  await page.getByText('Subir informe',{exact:true}).click();
+  await expect(uploader).toBeVisible();
+  await page.getByText('Subir informe',{exact:true}).click();
+  await page.locator('input[type=month]').first().fill('2020-01');
+  if (process.env.COMPARISON_DIR) await page.screenshot({path:process.env.COMPARISON_DIR+'/reports.png'});
+  const before = JSON.stringify([...records]);
+  await launch.click();
+  const modal = page.getByRole('dialog');
+  const select = modal.getByRole('combobox');
+  await expect(select).toBeVisible({timeout:10000});
+  await select.selectOption('SV|2606A37');
+  const row = name => modal.locator('tbody tr').filter({hasText:name}).first();
+  await expect(row('Stock Canet')).toContainText('Difiere');
+  await expect(row('Stock Canet').locator('td').nth(2)).toContainText('40');
+  await expect(row('Stock Canet').locator('td').nth(3)).toContainText('41');
+  await expect(row('Por montar')).toContainText('Coincide');
+  await expect(row('Por montar').locator('td').first()).toContainText('10');
+  await expect(row('Producción ·')).toContainText('0,75 cajas');
+  if (process.env.COMPARISON_DIR) await page.screenshot({path:process.env.COMPARISON_DIR+'/matrix.png'});
+  const [file] = await Promise.all([page.waitForEvent('download'),modal.getByRole('button',{name:/Descargar diferencias/}).click()]);
+  assert.ok(file.suggestedFilename().endsWith(day+'.pdf'));
+  if (process.env.COMPARISON_DIR) await file.saveAs(process.env.COMPARISON_DIR+'/lot.pdf');
+  await modal.getByRole('checkbox').check();
+  await expect(select.locator('option')).toHaveCount(3);
+  await select.selectOption('AV|2606A07');
+  await expect(row('Por montar')).toContainText('Difiere');
+  await expect(row('Por montar').locator('td').first()).toContainText('20');
+  await select.selectOption('ENT|2610A22');
+  await expect(row('Viales del albarán')).toContainText('Falta dato');
+  await expect(row('Stock Canet')).toContainText('Sin datos');
+  await modal.getByText(/Lotes con stock vendible/).click();
+  await modal.getByRole('button',{name:/Regeneryum/}).click();
+  await expect(select).toHaveValue('RG|2603A08');
+  await page.setViewportSize({width:390,height:844});
+  await expect(modal.getByRole('heading',{name:/Regeneryum/})).toBeVisible();
+  assert.ok(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth));
+  if (process.env.COMPARISON_DIR) await page.screenshot({path:process.env.COMPARISON_DIR+'/small.png'});
+  assert.equal(JSON.stringify([...records]),before);
+  fail = true;
+  await modal.getByRole('button',{name:'Actualizar'}).click();
+  await expect(modal.getByRole('alert')).toBeVisible();
+  fail = false;
+  await modal.getByRole('button',{name:'Reintentar'}).click();
+  await expect(select).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(modal).toBeHidden();
+  assert.deepEqual(issues,[]);
+  console.log('PASS: read-only lot comparison, overrides, damages, missing quantities, filters, PDF, retry and mobile');
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -255,6 +333,7 @@ async function testReports(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_COMPARISON) return await testComparison(openUser);
     if (process.env.TEST_REPORTS) return await testReports(openUser);
     await testService(openUser);
     for (const name of ['Esteban', 'Heidy']) {

@@ -113,7 +113,11 @@ export function OperationalFinalReport({ monthKey, userId }: { monthKey: string;
   });
   const report = state?.reports?.find(r => r.process === finalProcess && reportPeriod(r.year, r.month) === monthKey);
   if (sync.syncError) return <button type="button" onClick={sync.refresh}>Reintentar consulta del cierre operativo</button>;
-  if (loading || !report) return null;
+  if (loading) return <p role="status">Consultando el cierre mensual…</p>;
+  if (!report) return <section className="rounded-2xl border border-slate-200 bg-white p-4 text-slate-700">
+    <h3 className="font-black">Cierre de Control operativo · {monthKey}</h3>
+    <p className="mt-1 text-sm">Cuando se genere el informe final en «Cierre común», aparecerá aquí para abrirlo o descargarlo.</p>
+  </section>;
   const last = report.parts[report.parts.length - 1];
   return <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950">
     <div>

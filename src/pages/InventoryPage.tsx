@@ -2501,18 +2501,10 @@ function InventoryPage() {
     info: inventoryAuditFindings.filter((item) => item.severity === 'info').length,
   }), [inventoryAuditFindings]);
 
-  const inventoryProductMetaByCode = useMemo(() => {
-    const map = new Map<string, { modo: string; vialesPorCaja: number }>();
-    for (const row of productos) {
-      const producto = clean(row.producto);
-      if (!producto) continue;
-      map.set(producto, {
-        modo: clean(row.modo_stock).toUpperCase(),
-        vialesPorCaja: Math.max(0, toNum(row.viales_por_caja)),
-      });
-    }
-    return map;
-  }, [productos]);
+  const inventoryProductMetaByCode = useMemo(
+    () => buildInventoryProductMetaByCode(productos),
+    [productos],
+  );
 
   const convertKitComponentQuantity = useCallback((componentProductRaw: unknown, componentQuantityRaw: unknown, componentUnitRaw: unknown, kitQuantityRaw: unknown) => {
     const componentProduct = clean(componentProductRaw).toUpperCase();
@@ -2560,20 +2552,10 @@ function InventoryPage() {
     return map;
   }, [canonicalKnownCanetLotRows, normalizedMovements]);
 
-  const assemblyBoxesByProductLotToken = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const m of normalizedMovements) {
-      if (clean(m.afecta_stock).toUpperCase() !== 'SI') continue;
-      const qty = finishedBoxes(m, boxFactor(m.producto, inventoryProductMetaByCode.get(clean(m.producto))?.vialesPorCaja));
-      if (qty <= 0) continue;
-      const producto = clean(m.producto);
-      const lote = canonicalLotForProduct(canonicalKnownCanetLotRows, producto, clean(m.lote));
-      if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
-      const key = lotKeyOf(producto, lote);
-      map.set(key, (map.get(key) || 0) + qty);
-    }
-    return map;
-  }, [canonicalKnownCanetLotRows, normalizedMovements, inventoryProductMetaByCode]);
+  const assemblyBoxesByProductLotToken = useMemo(
+    () => buildAssemblyBoxesByProductLotToken(canonicalKnownCanetLotRows, normalizedMovements, inventoryProductMetaByCode),
+    [canonicalKnownCanetLotRows, normalizedMovements, inventoryProductMetaByCode],
+  );
 
   const assemblyBoxesSpainByProductLotToken = useMemo(() => {
     const map = new Map<string, number>();
@@ -2609,68 +2591,20 @@ function InventoryPage() {
     return map;
   }, [canonicalKnownCanetLotRows, normalizedMovements]);
 
-  const inferredLotVialesByKey = useMemo(() => {
-    const inboundBoxes = new Map<string, number>();
-    for (const m of normalizedMovements) {
-      if (clean(m.afecta_stock).toUpperCase() !== 'SI') continue;
-      const bodega = normalizeWarehouseAlias(clean(m.bodega)).toUpperCase();
-      if (bodega !== 'CANET') continue;
-      const producto = clean(m.producto);
-      const meta = inventoryProductMetaByCode.get(producto);
-      if (!meta || meta.modo !== 'ENSAMBLAJE' || meta.vialesPorCaja <= 0) continue;
-      const lote = canonicalLotForProduct(canonicalKnownCanetLotRows, producto, clean(m.lote));
-      if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
-      const key = lotKeyOf(producto, lote);
-      const tipo = normalizeSearch(clean(m.tipo_movimiento));
-      const qty = Math.max(0, toNum(m.cantidad_signed));
-      if (qty <= 0) continue;
-      if (tipo.includes('entrada') || tipo.includes('devol')) {
-        inboundBoxes.set(key, (inboundBoxes.get(key) || 0) + qty);
-      }
-    }
+  const inferredLotVialesByKey = useMemo(
+    () => buildInferredLotVialesByKey(canonicalKnownCanetLotRows, inventoryProductMetaByCode, normalizedMovements),
+    [canonicalKnownCanetLotRows, inventoryProductMetaByCode, normalizedMovements],
+  );
 
-    const map = new Map<string, number>();
-    for (const lotKey of new Set<string>([
-      ...Array.from(inboundBoxes.keys()),
-    ])) {
-      const [producto] = lotKey.split('|');
-      const meta = inventoryProductMetaByCode.get(producto);
-      if (!meta || meta.vialesPorCaja <= 0) continue;
-      const boxes = inboundBoxes.get(lotKey) || 0;
-      if (boxes <= 0) continue;
-      map.set(lotKey, Math.round(boxes * meta.vialesPorCaja));
-    }
-    return map;
-  }, [canonicalKnownCanetLotRows, inventoryProductMetaByCode, normalizedMovements]);
+  const seedLotByKey = useMemo(
+    () => buildSeedLotByKey(),
+    [],
+  );
 
-  const seedLotByKey = useMemo(() => {
-    const map = new Map<string, GenericRow>();
-    for (const row of (seed.lotes as GenericRow[])) {
-      const producto = clean(row.producto);
-      const lote = canonicalLotForProduct(seed.lotes as GenericRow[], producto, clean(row.lote));
-      if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
-      map.set(lotKeyOf(producto, lote), { ...row, lote });
-    }
-    return map;
-  }, []);
-
-  const effectiveLotVialesByKey = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const row of visibleLotes) {
-      const producto = clean(row.producto);
-      const lote = clean(row.lote);
-      if (!producto || !lote) continue;
-      const key = lotKeyOf(producto, lote);
-      const currentViales = toVialesNum((row as any).viales_recibidos);
-      const seedViales = toVialesNum((seedLotByKey.get(key) as any)?.viales_recibidos);
-      const inferredViales = inferredLotVialesByKey.get(key) || 0;
-      const correctedViales = LOT_VIALES_CORRECTIONS.get(key) || 0;
-      const traced = tracedLots.get(key);
-      map.set(key, traced ? vialCount(traced.deliveryNoteQuantity || traced.quantity)
-        : Math.max(currentViales, seedViales, inferredViales, correctedViales));
-    }
-    return map;
-  }, [inferredLotVialesByKey, seedLotByKey, visibleLotes, tracedLots]);
+  const effectiveLotVialesByKey = useMemo(
+    () => buildEffectiveLotVialesByKey(inferredLotVialesByKey, seedLotByKey, visibleLotes, tracedLots),
+    [inferredLotVialesByKey, seedLotByKey, visibleLotes, tracedLots],
+  );
 
   const effectiveLotCaducityByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -8582,3 +8516,137 @@ function TextEditModal({
 }
 
 export default InventoryPage;
+
+
+function buildInventoryProductMetaByCode(
+  productos: GenericRow[],
+) {
+  const map = new Map<string, { modo: string; vialesPorCaja: number }>();
+  for (const row of productos) {
+    const producto = clean(row.producto);
+    if (!producto) continue;
+    map.set(producto, {
+      modo: clean(row.modo_stock).toUpperCase(),
+      vialesPorCaja: Math.max(0, toNum(row.viales_por_caja)),
+    });
+  }
+  return map;
+}
+
+function buildAssemblyBoxesByProductLotToken(
+  canonicalKnownCanetLotRows: GenericRow[],
+  normalizedMovements: Movement[],
+  inventoryProductMetaByCode: ReturnType<typeof buildInventoryProductMetaByCode>,
+) {
+  const map = new Map<string, number>();
+  for (const m of normalizedMovements) {
+    if (clean(m.afecta_stock).toUpperCase() !== 'SI') continue;
+    const qty = finishedBoxes(m, boxFactor(m.producto, inventoryProductMetaByCode.get(clean(m.producto))?.vialesPorCaja));
+    if (qty <= 0) continue;
+    const producto = clean(m.producto);
+    const lote = canonicalLotForProduct(canonicalKnownCanetLotRows, producto, clean(m.lote));
+    if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
+    const key = lotKeyOf(producto, lote);
+    map.set(key, (map.get(key) || 0) + qty);
+  }
+  return map;
+}
+
+function buildInferredLotVialesByKey(
+  canonicalKnownCanetLotRows: GenericRow[],
+  inventoryProductMetaByCode: ReturnType<typeof buildInventoryProductMetaByCode>,
+  normalizedMovements: Movement[],
+) {
+  const inboundBoxes = new Map<string, number>();
+  for (const m of normalizedMovements) {
+    if (clean(m.afecta_stock).toUpperCase() !== 'SI') continue;
+    const bodega = normalizeWarehouseAlias(clean(m.bodega)).toUpperCase();
+    if (bodega !== 'CANET') continue;
+    const producto = clean(m.producto);
+    const meta = inventoryProductMetaByCode.get(producto);
+    if (!meta || meta.modo !== 'ENSAMBLAJE' || meta.vialesPorCaja <= 0) continue;
+    const lote = canonicalLotForProduct(canonicalKnownCanetLotRows, producto, clean(m.lote));
+    if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
+    const key = lotKeyOf(producto, lote);
+    const tipo = normalizeSearch(clean(m.tipo_movimiento));
+    const qty = Math.max(0, toNum(m.cantidad_signed));
+    if (qty <= 0) continue;
+    if (tipo.includes('entrada') || tipo.includes('devol')) {
+      inboundBoxes.set(key, (inboundBoxes.get(key) || 0) + qty);
+    }
+  }
+
+  const map = new Map<string, number>();
+  for (const lotKey of new Set<string>([
+    ...Array.from(inboundBoxes.keys()),
+  ])) {
+    const [producto] = lotKey.split('|');
+    const meta = inventoryProductMetaByCode.get(producto);
+    if (!meta || meta.vialesPorCaja <= 0) continue;
+    const boxes = inboundBoxes.get(lotKey) || 0;
+    if (boxes <= 0) continue;
+    map.set(lotKey, Math.round(boxes * meta.vialesPorCaja));
+  }
+  return map;
+}
+
+function buildSeedLotByKey(
+) {
+  const map = new Map<string, GenericRow>();
+  for (const row of (seed.lotes as GenericRow[])) {
+    const producto = clean(row.producto);
+    const lote = canonicalLotForProduct(seed.lotes as GenericRow[], producto, clean(row.lote));
+    if (!producto || !lote || isInvalidLegacyLot(producto, lote)) continue;
+    map.set(lotKeyOf(producto, lote), { ...row, lote });
+  }
+  return map;
+}
+
+function buildEffectiveLotVialesByKey(
+  inferredLotVialesByKey: ReturnType<typeof buildInferredLotVialesByKey>,
+  seedLotByKey: ReturnType<typeof buildSeedLotByKey>,
+  visibleLotes: GenericRow[],
+  tracedLots: Map<string, GenericRow>,
+) {
+  const map = new Map<string, number>();
+  for (const row of visibleLotes) {
+    const producto = clean(row.producto);
+    const lote = clean(row.lote);
+    if (!producto || !lote) continue;
+    const key = lotKeyOf(producto, lote);
+    const currentViales = toVialesNum((row as any).viales_recibidos);
+    const seedViales = toVialesNum((seedLotByKey.get(key) as any)?.viales_recibidos);
+    const inferredViales = inferredLotVialesByKey.get(key) || 0;
+    const correctedViales = LOT_VIALES_CORRECTIONS.get(key) || 0;
+    const traced = tracedLots.get(key);
+    map.set(key, traced ? vialCount(traced.deliveryNoteQuantity || traced.quantity)
+      : Math.max(currentViales, seedViales, inferredViales, correctedViales));
+  }
+  return map;
+}
+
+// Solo lectura. La comparativa utiliza el catálogo de referencia de Control de stock,
+// que puede completar códigos cortos de movimientos históricos.
+export function inventoryComparisonCatalog(catalog: GenericRow[], hidden: Set<string>) {
+  const available = (row: GenericRow) => row.producto && row.lote && !hidden.has(lotKeyOf(row.producto, row.lote));
+  const visible = dedupeCanonicalCanetLots(catalog).filter(row => !isLotDeleted(row) && available(row));
+  const known = dedupeCanonicalCanetLots([...visible, ...CANET_LOT_REFERENCE_ROWS]).filter(available);
+  return { visible, known };
+}
+
+export function inventoryComparisonQuantities(
+  visibleLotes: GenericRow[], known: GenericRow[], productos: GenericRow[], normalizedMovements: Movement[],
+  tracedLots: Map<string, GenericRow>, finalizations: LotAssemblyFinalizationEntry[],
+) {
+  const canonicalKnownCanetLotRows = [...known, ...CANET_LOT_REFERENCE_ROWS];
+  const inventoryProductMetaByCode = buildInventoryProductMetaByCode(productos);
+  const assemblyBoxesByProductLotToken = buildAssemblyBoxesByProductLotToken(canonicalKnownCanetLotRows, normalizedMovements, inventoryProductMetaByCode);
+  const inferredLotVialesByKey = buildInferredLotVialesByKey(canonicalKnownCanetLotRows, inventoryProductMetaByCode, normalizedMovements);
+  const seedLotByKey = buildSeedLotByKey();
+  const effectiveLotVialesByKey = buildEffectiveLotVialesByKey(inferredLotVialesByKey, seedLotByKey, visibleLotes, tracedLots);
+  return {
+    assembled: assemblyBoxesByProductLotToken,
+    vials: effectiveLotVialesByKey,
+    finished: buildLotAssemblyFinalizedMapFromEntries(visibleLotes, finalizations),
+  };
+}
