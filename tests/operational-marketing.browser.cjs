@@ -14,7 +14,7 @@ const urlFor = (year, month) => origin + '/control-operativo?process=sistemas_an
 const records = new Map();
 const put = (key, payload) => records.set(key, {key, payload, updated_at: String(++revision)});
 let revision = 0, fail = false, races = 0;
-let collide = false, releaseWrite;
+let collide = false, releaseWrite, raceCorrection = false;
 const issues = [];
 put(key, { records: [{
   id:'legacy', year:2026, month:12, process:'ventas_salidas', status:'pendiente', reviewed:false,
@@ -211,6 +211,112 @@ async function testReports(openUser) {
   console.log('PASS: nine cards, common close, monthly PDF, reload, report period, stale report');
 }
 
+async function testCorrections(openUser) {
+  const page = await openUser('Thalia');
+  page.setDefaultTimeout(10000);
+  const date = new Date();
+  const year = date.getFullYear(), month = date.getMonth()+1;
+  const day = [year,month,date.getDate()].map(x=>String(x).padStart(2,'0')).join('-');
+  const lot = {producto:'ISO', lote:'260533', estado:'ACTIVO'};
+  const cell = 'stock.ISO · 260533 · HUARTE.Stock Lunaris';
+  const generatedAt = new Date(date.getTime()-20000).toISOString();
+  const part = {process:'inventario_stock', generatedAt, title:'Stock', tables:[], author:'Test'};
+  const state = () => records.get(key).payload;
+  const card = () => state().records.find(r=>r.process==='inventario_stock');
+  put(key,{records:[{
+    year,month,id:'stock',process:part.process,status:'pendiente',reviewed:false,updatedAt:generatedAt,
+    fields:{observaciones:'Preservar',__manualOverrideKeys:'["otros"]', otros:'123'},attachments:{},checklist:{},
+  }],monthClosures:[],reports:[
+    {year,month,process:part.process,generatedAt,parts:[part]},
+    {year,month,process:'cierre_comun',generatedAt,parts:[part,{...part,process:'cierre_comun'}]},
+  ]});
+  put('inventory_canet_lotes_v1',[lot]);
+  put('traceability_dossier_v1',{lots:[{productName:'ISO',lotNumber:'260533',deliveryNoteQuantity:'100'}]});
+  put('albaranes_state_v1',{products:[]});
+  put('inventory_stock_control_snapshot_v1',{canetVisibleStockRows:[
+    {...lot,bodega:'CANET',stock:40},{...lot,bodega:'HUARTE',stock:60}
+  ]});
+  movements.splice(0,movements.length,{...lot,inventory_id:'canet',id:1,fecha:day,bodega:'CANET',cantidad:40,signo:1,tipo_movimiento:'entrada_bruto',afecta_stock:'SI'});
+  const originData = () => JSON.stringify([...records].filter(([k])=>k!==key));
+  const unchanged = originData();
+  const start = () => page.getByRole('button',{name:'Generar comparativa'}).click();
+  const review = page.getByRole('dialog',{name:/Revisar diferencia|Confirmar cambio|Historial ·/});
+  const huarte = page.locator('tbody tr').filter({hasText:'Stock Huarte'}).first();
+  const begin = () => huarte.getByRole('button',{name:'Difiere'}).click();
+  const pickZero = () => review.getByRole('radio',{name:'Stock 0',exact:true}).check();
+  const apply = review.getByRole('button',{name:'Aplicar corrección en Control operativo'});
+  const confirm = review.getByRole('button',{name:'Confirmar corrección'});
+  const update = () => page.getByRole('button',{name:'Actualizar',exact:true}).click();
+  await page.goto(origin+'/finanzas-operativas?view=informes');
+  await start();
+  await begin();
+  await review.getByRole('radio',{name:'Control operativo 60'}).check();
+  await expect(apply).toBeDisabled();
+  await pickZero();
+  await review.getByRole('textbox',{name:/Cómo lo comprobaste/}).fill('Comprobado en Huarte');
+  await apply.click();
+  await expect(review.getByText('60 → 0')).toBeVisible();
+  assert.equal(card().fields[cell],undefined);
+  await review.getByRole('button',{name:'Volver'}).click();
+  await apply.click();
+  if (process.env.COMPARISON_DIR) await page.screenshot({path:process.env.COMPARISON_DIR+'/confirm.png'});
+  await confirm.click();
+  await expect(huarte).toContainText('Coincide');
+  assert.equal(card().fields[cell],'0');
+  assert.equal(card().fields.observaciones,'Preservar');
+  assert.ok(JSON.parse(card().fields.__manualOverrideKeys).includes('otros'));
+  assert.ok(card().reportOutdated);
+  assert.equal(state().reports[0].generatedAt,generatedAt);
+  assert.equal(originData(),unchanged);
+  await page.keyboard.press('Escape');
+  await expect(page.getByText(/Hay cambios posteriores/)).toBeVisible({timeout:15000});
+  await page.goto(urlFor(year,month).replace('sistemas_analytics','inventario_stock'));
+  const badge = page.getByText('Corregido desde Comparativa',{exact:true});
+  await expect(badge).toBeVisible({timeout:15000});
+  await expect(badge.locator('xpath=ancestor::td').locator('input')).toHaveValue('0');
+  await badge.click();
+  await expect(page.getByText('Comprobado en Huarte',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Recargar sugeridos'}).click();
+  await confirmed(page);
+  await expect(badge.locator('xpath=ancestor::td').locator('input')).toHaveValue('0');
+  await save(page);
+  await confirmed(page);
+  await page.reload();
+  await expect(badge).toBeVisible();
+  await page.goto(origin+'/finanzas-operativas?view=informes');
+  await start();
+  await huarte.getByRole('button',{name:'Historial'}).click();
+  await review.getByRole('button',{name:/Restaurar sugerencia automática/}).click();
+  await review.getByRole('button',{name:'Confirmar reversión'}).click();
+  await expect(huarte).toContainText('Difiere');
+  assert.ok(!JSON.parse(card().fields.__manualOverrideKeys).includes(cell));
+  assert.equal(JSON.parse(card().fields['__comparisonHistory.'+cell]).length,2);
+  await begin();
+  await pickZero();
+  await apply.click();
+  // A second editor writes after the fresh control read but before the versioned update.
+  raceCorrection = true;
+  await confirm.click();
+  await expect(review.getByRole('alert')).toContainText('han cambiado');
+  assert.equal(card().fields.observaciones,'Aporte concurrente');
+  await page.keyboard.press('Escape');
+  await update();
+  await begin();
+  await pickZero();
+  await apply.click();
+  state().monthClosures=[{year,month,closed:true}];
+  await confirm.click();
+  await expect(review.getByRole('alert')).toContainText('han cambiado');
+  await page.keyboard.press('Escape');
+  await update();
+  await begin();
+  await expect(review.getByText(/El mes está cerrado/)).toBeVisible();
+  await expect(apply).toHaveCount(0);
+  assert.equal(JSON.parse(card().fields['__comparisonHistory.'+cell]).length,2);
+  assert.deepEqual(issues,[]);
+  console.log('PASS: confirmed 60 to 0, separate inventory, stale reports, visible audit after reload, undo and closed month');
+}
+
 async function testComparison(openUser) {
   const page = await openUser('Thalia');
   const date = new Date();
@@ -383,6 +489,12 @@ async function testComparison(openUser) {
           if (!releaseWrite) await new Promise(resolve => { releaseWrite = resolve; });
           else { collide = false; releaseWrite(); }
         }
+        if (id === key && raceCorrection && method === 'PATCH') {
+          raceCorrection = false;
+          const concurrent = records.get(key).payload;
+          concurrent.records[0].fields.observaciones = 'Aporte concurrente';
+          put(key, concurrent);
+        }
         if (method === 'PATCH' && url.searchParams.get('updated_at') !== 'eq.'+records.get(id)?.updated_at) {
           races++;
           return send([]);
@@ -395,6 +507,7 @@ async function testComparison(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_CORRECTIONS) return await testCorrections(openUser);
     if (process.env.TEST_COMPARISON) return await testComparison(openUser);
     if (process.env.TEST_REPORTS) return await testReports(openUser);
     await testService(openUser);

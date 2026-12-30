@@ -176,10 +176,14 @@ function ComparisonDialog({ close }: { close: () => void }) {
         </details>
       </>}
       {editing && <ReviewDialog report={report} lot={lot} row={editing} engine={engine} cancel={() => edit(undefined)}
-        saved={(updated, choice) => {
+        saved={(updated, choice, corrected) => {
           setResult({ report: updated, engine });
           choose(lot.id);
-          setNotice(lot.label + ' · ' + editing.name + (choice ? ' · Referencia guardada · ' + fmt(choice.value) + ' (' + choice.source + ')' : ' · Pendiente de revisión'));
+          if (corrected) {
+            filter(false);
+            setNotice(lot.label + ' · ' + editing.name + ' · Control operativo actualizado a ' + fmt(choice.value) + '. Las existencias se conservan.');
+            dialog.current.scrollTop = 0;
+          } else setNotice(lot.label + ' · ' + editing.name + (choice ? ' · Referencia guardada · ' + fmt(choice.value) + ' (' + choice.source + ')' : ' · Pendiente de revisión'));
           edit(undefined);
         }} />}
     </div>
@@ -193,7 +197,11 @@ function MatrixRow({ row, engine, edit }: { row: ComparisonRow; engine: Engine; 
       {row.name}{row.note && <small className="block font-medium text-slate-600">{row.note}</small>}
     </th>
     {row.cells.map((v, i) => <td key={i} className={(v == null ? 'hidden text-slate-400' : 'flex justify-between font-semibold') + ' px-2.5 py-1 md:table-cell md:py-2'}>
-      <span className="text-slate-600 md:hidden">{engine.columns[i]}</span>{engine.formatValue(v)}
+      <span className="text-slate-600 md:hidden">{engine.columns[i]}</span>
+      <span>{engine.formatValue(v)}
+        {i === 3 && !!row.target?.history.length && <button type="button" className="ml-auto block rounded bg-sky-100 px-2 py-1 text-xs font-bold text-sky-900 hover:underline"
+          onClick={() => edit(row)}>Historial</button>}
+      </span>
     </td>)}
     <td className="flex items-center justify-between px-2.5 py-1 md:table-cell md:py-2">
       <span className="text-slate-600 md:hidden">Resultado</span>
@@ -208,10 +216,17 @@ function MatrixRow({ row, engine, edit }: { row: ComparisonRow; engine: Engine; 
 
 function ReviewDialog({ report, lot, row, engine, cancel, saved }: {
   report: Comparison; lot: Comparison['lots'][number]; row: ComparisonRow; engine: Engine;
-  cancel: () => void; saved: (updated: Comparison, choice: ReferenceChoice | null) => void;
+  cancel: () => void; saved: (updated: Comparison, choice: ReferenceChoice | null, corrected?: boolean) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { currentUser } = useAuth();
+  const [preview, setPreview] = useState<{ choice: ReferenceChoice; reverse: boolean }>();
+  const target = row.target;
+  const last = target?.history[0];
+  const undoValue = last?.wasManual ? last.before : target?.suggested;
+  const mayCorrect = !!currentUser?.isAdmin && !!target && !report.closed;
+  const mayUndo = mayCorrect && !!last && !last.reversed && target.manual && target.value === last.after
+    && Number.isFinite(undoValue) && undoValue !== target.value;
   const previous = row.lastReview;
   const confirmed = engine.isConfirmed(row);
   const choice = confirmed ? previous.choice : null;
@@ -234,13 +249,17 @@ function ReviewDialog({ report, lot, row, engine, cancel, saved }: {
     ? (/^\d+(?:[.,]\d{1,2})?$/.test(manual.trim()) ? Number(manual.replace(',', '.')) : NaN)
     : options.find(option => option.source === source)?.value;
   const valid = Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+  const stockCell = target?.process === 'inventario_stock';
+  const canApply = mayCorrect && valid && value !== target.value && (!stockCell || Number.isInteger(value));
   async function save(next: ReferenceChoice | null) {
     if (saving || conflict) return;
     setSaving(true);
     setError('');
     try {
-      const updated = await engine.confirmComparison(report, lot.id, row, next, currentUser);
-      saved(updated, next);
+      const updated = preview
+        ? await engine.correctComparison(report, lot.id, row, preview.choice, currentUser, preview.reverse)
+        : await engine.confirmComparison(report, lot.id, row, next, currentUser);
+      saved(updated, next, !!preview);
     } catch (e) {
       setConflict(e instanceof ReviewConflict);
       setError(e instanceof ReviewConflict ? e.message : 'No se pudo confirmar el guardado. Comprueba la conexión y vuelve a intentarlo.');
@@ -254,11 +273,43 @@ function ReviewDialog({ report, lot, row, engine, cancel, saved }: {
     <div className="flex items-start justify-between gap-3 bg-[#153348] p-5 text-white">
       <div>
         <p className="text-sm font-bold text-teal-200">{lot.label}</p>
-        <h2 className="mt-1 text-xl font-black" id="review-title">Revisar diferencia · {row.name}</h2>
+        <h2 className="mt-1 text-xl font-black" id="review-title">{preview ? 'Confirmar cambio' : row.status === 'Difiere' ? 'Revisar diferencia' : 'Historial'} · {row.name}</h2>
       </div>
       <button type="button" className="rounded-full bg-white/10 p-2" aria-label="Cerrar revisión" onClick={cancel} disabled={saving}><X size={18}/></button>
     </div>
     <div className="space-y-4 p-4 text-sm sm:p-5">
+      {preview ? <>
+        <div className="rounded-xl border border-sky-200 bg-sky-50 p-4">
+          <p className="font-black">Control operativo · {report.day.slice(0, 7)}</p>
+          <p className="mt-1">{stockCell ? 'Inventario / Stock · Stock Lunaris' : 'Ensamblajes finalizados · ' + target.key.split('.').pop()}</p>
+          <p className="my-2 text-2xl font-black">{engine.formatValue(target.value)} → {engine.formatValue(preview.choice.value)}</p>
+          <p>{preview.choice.source}</p>
+          {preview.choice.note && <p className="mt-2 break-words">{preview.choice.note}</p>}
+        </div>
+        <p>Se guardará el cambio con tu nombre y la fecha. Solo se modificará esta casilla del control mensual. Las existencias, los movimientos y los demás registros de origen se conservan.</p>
+        <p className="rounded-xl bg-amber-50 p-3 text-amber-950">Si ya generaste el informe de la tarjeta o el cierre común, tendrás que volver a generarlos.</p>
+        <div className="flex flex-wrap justify-between gap-2">
+          <button type="button" className={button + ' border border-slate-300'} disabled={saving} onClick={() => {setPreview(undefined); setError('');}}>Volver</button>
+          <button type="button" className={button + ' bg-teal-800 text-white'} disabled={saving || conflict} onClick={() => save(preview.choice)}>
+            {saving ? 'Comprobando…' : preview.reverse ? 'Confirmar reversión' : 'Confirmar corrección'}
+          </button>
+        </div>
+        {error && <p role="alert" className="font-bold text-rose-800">{error}</p>}
+      </> : <>
+      {last && <div className="space-y-2 rounded-xl bg-sky-50 p-3 text-sky-950">
+        <p className="font-bold">Historial de Control operativo</p>
+        {target.history.map(item => <div key={item.id} className="border-t border-sky-200 pt-2">
+          <strong>{engine.formatValue(item.before)} → {engine.formatValue(item.after)} · {item.source}</strong>
+          <p>{item.author} · {engine.comparisonTime(new Date(item.at))}</p>
+          {item.note && <p className="break-words">{item.note}</p>}
+        </div>)}
+        {mayUndo && <button type="button" className="font-bold underline" disabled={saving || conflict}
+          onClick={() => setPreview({reverse: true, choice: {value: undoValue, source: last.wasManual ? 'Reversión manual' : 'Restaurar sugerencia automática', note: ''}})}>
+          {last.wasManual ? 'Deshacer última corrección' : 'Restaurar sugerencia automática'} · {engine.formatValue(undoValue)}
+        </button>}
+      </div>}
+      {report.closed && <p className="rounded-xl bg-amber-50 p-3 text-amber-950">El mes está cerrado. Las correcciones de Control operativo están bloqueadas.</p>}
+      {row.status === 'Difiere' && <>
       {previous?.choice && <div className={'rounded-xl p-3 ' + (confirmed ? 'bg-sky-50' : 'bg-amber-50')}>
         <p className="font-bold">{confirmed ? 'Referencia actual' : 'Las cifras cambiaron. Revisa la referencia anterior.'}</p>
         <p>{engine.formatValue(previous.choice.value)} · {previous.choice.source} · {previous.author} · {engine.comparisonTime(new Date(previous.date))}</p>
@@ -283,14 +334,24 @@ function ReviewDialog({ report, lot, row, engine, cancel, saved }: {
             placeholder="Ej. Recuento físico con el equipo de Huarte" value={note} onChange={event => setNote(event.target.value)} />
         </label>
       </fieldset>
-      <p className="text-slate-600">Guarda una referencia para la comparativa y el PDF de este mes. Las existencias y las cifras originales se conservan. Si cambian las cantidades, tendrás que revisarla de nuevo.</p>
+      <p className="text-slate-600">«Guardar referencia» solo anota tu elección en la comparativa y el PDF del mes.</p>
+      {mayCorrect && valid && target.value === value && <p className="font-semibold text-teal-900">Control operativo ya indica esa cantidad. La diferencia con las demás pantallas seguirá visible.</p>}
+      {mayCorrect && stockCell && valid && !Number.isInteger(value) && <p className="text-amber-900">El stock de la bodega se corrige en cajas enteras.</p>}
+      {!target && typeof row.cells[3] === 'number' && <p className="text-amber-900">Esta cifra no corresponde a una única casilla. Revisa el desglose en Control operativo.</p>}
       {error && <p role="alert" className="font-bold text-rose-800">{error}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button type="button" onClick={cancel} disabled={saving} className={button + ' border border-slate-300'}>Cancelar</button>
         <button type="button" className={button + ' bg-teal-800 text-white hover:bg-teal-900'} disabled={!valid || saving || conflict}
           onClick={() => save({source, value, note: note.trim()})}>{saving ? 'Comprobando…' : 'Guardar referencia'}</button>
       </div>
+      {mayCorrect && <button type="button" className={button + ' w-full border border-sky-300 bg-sky-50 text-sky-950 hover:bg-sky-100'}
+        disabled={saving || conflict || !canApply}
+        onClick={() => setPreview({ choice: {source, value, note: note.trim()}, reverse: false })}>
+        Aplicar corrección en Control operativo <ChevronRight size={16}/>
+      </button>}
       {confirmed && <button type="button" className="font-bold text-rose-800 underline" disabled={saving || conflict} onClick={() => save(null)}>Volver a dejar pendiente</button>}
+      </>}
+      </>}
     </div>
   </dialog>, document.body);
 }

@@ -7,7 +7,7 @@ import { DAILY_INVENTORY_CONTROL_KEY, INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY, norm
 import { normalizeProduct } from '../hooks/useAlbaranes';
 import { traceabilityStockAt } from '../hooks/useTraceabilityStock';
 import { inventoryComparisonCatalog, inventoryComparisonQuantities } from '../pages/InventoryPage';
-import { operationalLotValues } from '../pages/OperationalControlPage';
+import { operationalLotValues, correctOperationalCell, type CorrectionTarget } from '../pages/OperationalControlPage';
 import { STORAGE_HUARTE_VISUAL_STOCK_BY_LOT } from './canetStock';
 import { INVENTORY_MONTHLY_CLOSURES_KEY } from './inventoryMonthlyClose';
 import { normalizeInventoryWarehouse } from './inventoryStock';
@@ -37,6 +37,7 @@ type Value = number | 'Sin datos' | null;
 type Cells = [stock: Value, trace: Value, daily?: Value, control?: Value, panel?: Value, documents?: Value];
 export type ComparisonRow = {
   lastReview?: LotReview;
+  target?: CorrectionTarget;
   name: string; cells: Value[]; note: string; status: 'Difiere' | 'Falta dato' | 'Coincide' | 'Sin cruce';
 };
 export const formatValue = (x: Value) => typeof x === 'number' ? x.toLocaleString('de-DE') : x ?? '—';
@@ -77,11 +78,16 @@ async function readMovements(scope: 'canet' | 'huarte', signal: AbortSignal) {
   return rows;
 }
 
-export async function loadComparison(signal: AbortSignal) {
+async function readSources(signal: AbortSignal) {
+  let controlVersion: string | null = null;
   const shared = await Promise.all(Object.entries(keys).map(async ([name, key]) => {
-    const { data, error } = await supabase.from('shared_json_state').select('payload')
+    const { data, error } = await supabase.from('shared_json_state').select('payload,updated_at')
       .eq('key', key).abortSignal(signal).maybeSingle();
     if (error) throw new Error('No se pudieron consultar los datos compartidos.');
+    if (name === 'control' && data) {
+      if (!data.updated_at || !Array.isArray(data.payload?.records)) throw new Error('No se pudo verificar el control mensual.');
+      controlVersion = data.updated_at;
+    }
     return [name, data?.payload] as const;
   }));
   const [canet, huarte] = await Promise.all([
@@ -91,6 +97,11 @@ export async function loadComparison(signal: AbortSignal) {
   if (!Array.isArray(sources.lots) || !Array.isArray(sources.dossier?.lots) || !Array.isArray(sources.documents?.products)) {
     throw new Error('Faltan datos de lotes, trazabilidad o albaranes. No se ha generado una comparativa parcial.');
   }
+  return { sources, canet, huarte, controlVersion };
+}
+
+export async function loadComparison(signal: AbortSignal) {
+  const { sources, canet, huarte } = await readSources(signal);
   return loadReviews(compareLots(sources, canet, huarte, new Date()), signal);
 }
 
@@ -119,10 +130,18 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
   });
   const adjustments = new Map<string, string[]>();
   const opWarehouses = new Map<string, Map<string, Value>>();
+  const destinations = new Map<string, CorrectionTarget>();
+  // Short and long aliases may map to the same visible lot. Do not edit an ambiguous destination.
+  function register(id: string, name: string, target: CorrectionTarget) {
+    const key = id + ':' + name;
+    destinations.set(key, destinations.has(key) ? undefined : target);
+  }
   for (const row of op.stock) {
     const warehouse = normalizeInventoryWarehouse(row.warehouse);
     if (!['CANET', 'HUARTE', 'MAS BORRAS'].includes(warehouse)) continue;
     const id = masterLotKey(row.product, row.lot);
+    const concept = warehouse === 'CANET' ? 'Stock Canet' : warehouse === 'HUARTE' ? 'Stock Huarte' : 'Stock Mas Borrás';
+    register(id, concept, row.target);
     if (!opWarehouses.has(id)) opWarehouses.set(id, new Map());
     opWarehouses.get(id).set(warehouse, row.stock ?? 'Sin datos');
     if (row.stock !== row.suggested) {
@@ -131,6 +150,12 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
     }
   }
   const opFinal = new Map(op.finalized.map(r => [masterLotKey(r.product, r.lot), r]));
+  for (const row of op.finalized) {
+    const id = masterLotKey(row.product, row.lot);
+    register(id, 'Ensambladas acumuladas', row.assembled);
+    register(id, 'Viales del albarán', row.vials);
+    register(id, 'Cajas teóricas completas', row.boxes);
+  }
   const report = normalizeInventoryDailyState(d.daily).reports.find(r => r.dateKey === day);
   const daily = index((report?.manualTables.stock || []).filter(r => normalizeInventoryWarehouse(r.bodega || 'CANET') === 'CANET'));
   const published = (main: string, fallback: string) => index((d.snapshot?.[main]?.length
@@ -179,6 +204,8 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
     const rows: ComparisonRow[] = [];
     function add(name: string, values: Cells, note?: string) {
       const row = comparisonRow(name, values, note);
+      const target = destinations.get(id + ':' + name);
+      if (target && Number.isFinite(target.value) && row.cells[3] === target.value) row.target = target;
       if (row.cells.some(v => v != null)) rows.push(row);
     }
     add('Stock vendible', [active ? sellable : null, trSellable]);
@@ -188,9 +215,9 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
     if (number(event?.zoho) != null) add('Canet · Zoho', [canetStock, null, number(event.zoho)]);
     add('Stock Huarte', [huarteStock, null, null, opStock?.get('HUARTE')]);
     add('Stock Mas Borrás', [warehouse('MAS BORRAS'), null, null, opStock?.get('MAS BORRAS')]);
-    add('Ensambladas acumuladas', [active ? done : quantities.assembled.get(id), lot ? made : null, null, fin?.assembled, current?.salidas]);
-    add('Viales del albarán', [vials || null, lot && factor ? received ?? 'Sin datos' : null, null, fin?.vials, current?.viales || null]);
-    add('Cajas teóricas completas', [null, received != null && factor ? balance.boxes : null, null, fin?.boxes],
+    add('Ensambladas acumuladas', [active ? done : quantities.assembled.get(id), lot ? made : null, null, fin?.assembled.value, current?.salidas]);
+    add('Viales del albarán', [vials || null, lot && factor ? received ?? 'Sin datos' : null, null, fin?.vials.value, current?.viales || null]);
+    add('Cajas teóricas completas', [null, received != null && factor ? balance.boxes : null, null, fin?.boxes.value],
       factor ? factor === 1 ? '1 vial por caja' : factor + ' viales por caja' : '');
     add('Producción · viales dañados', [null, lot ? production : null, null, fin?.production, null, documents.has(id) ? production : null],
       damageBoxEquivalent(production, factor));
@@ -203,7 +230,7 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
     if (balance.loose) notes.push('Además de las cajas teóricas completas, el albarán deja ' + balance.loose + (balance.loose === 1 ? ' vial suelto.' : ' viales sueltos.'));
     if (closed) notes.push('El lote está agotado o el ensamblaje ya se cerró. Por eso el pendiente de Trazabilidad es cero.');
     if (finished && final?.cajas_buenas != null && made !== done) notes.push('Trazabilidad usa las cajas buenas confirmadas al cerrar. Stock suma las entradas de cajas terminadas.');
-    if (fin && fin.assembled !== made && final?.cajas_buenas == null) notes.push('Sin cajas buenas confirmadas, Control operativo toma el montaje de España. Comprueba los demás movimientos del lote.');
+    if (fin && fin.assembled.value !== made && final?.cajas_buenas == null) notes.push('Sin cajas buenas confirmadas, Control operativo toma el montaje de España. Comprueba los demás movimientos del lote.');
     if (rows.some(r => r.name === 'Canet + Huarte' && r.status === 'Difiere')) notes.push('La tabla combinada del panel usa el inventario visual de Huarte. Stock suma los saldos vendibles de las dos bodegas.');
     return {
       id, label, rows, notes, sellable, trSellable, pending: active ? pending : null, trPending, canetStock, opCanet: opStock?.get('CANET'),
@@ -216,7 +243,8 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
       (d.cache?.monthKey ? ' El desglose publicado corresponde a ' + d.cache.monthKey + '.' : '');
   const hasControl = d.control?.records?.some((r: Row) =>
     Number(r.year) === year && Number(r.month) === month && r.process === 'inventario_stock');
-  return { lots, day, date, daily: !!report, huarteSource, hasControl, publishedAt: d.snapshot?.updatedAt, hasPanel: !!(panel.size || panelCanet.size || combined.size) };
+  const closed = !!d.control?.monthClosures?.some((c: Row) => c.year === year && c.month === month && c.closed);
+  return { lots, day, date, closed, daily: !!report, huarteSource, hasControl, publishedAt: d.snapshot?.updatedAt, hasPanel: !!(panel.size || panelCanet.size || combined.size) };
 }
 export type Comparison = ReturnType<typeof compareLots>;
 
@@ -230,6 +258,42 @@ export async function confirmComparison(
   if (current.day !== report.day || !latest || latest.status !== 'Difiere' ||
     !matchesValues(row.cells, latest) || row.lastReview?.id !== latest.lastReview?.id) throw new ReviewConflict();
   return saveReview(current, lotId, latest, choice, actor);
+}
+
+// Correction and provenance are committed together, exclusively to Control operativo.
+// A concurrent change to that document (including closing the month) must abort the write.
+export async function correctComparison(
+  report: Comparison, lotId: string, row: ComparisonRow, choice: ReferenceChoice,
+  actor: Parameters<typeof saveReview>[4], reverse: boolean,
+) {
+  if (!actor?.isAdmin || report.closed || !row.target || (!reverse && row.status !== 'Difiere')) throw new ReviewConflict();
+  const signal = AbortSignal.timeout(60000);
+  const { sources, canet, huarte, controlVersion } = await readSources(signal);
+  const date = new Date();
+  const current = await loadReviews(compareLots(sources, canet, huarte, date), signal);
+  const lot = current.lots.find(item => item.id === lotId);
+  const latest = lot?.rows.find(item => item.name === row.name);
+  if (current.closed || current.day !== report.day || !latest?.target || latest.lastReview?.id !== row.lastReview?.id ||
+    !matchesValues(row.cells, latest) || JSON.stringify(latest.target) !== JSON.stringify(row.target)) throw new ReviewConflict();
+  const payload = correctOperationalCell(sources.control, latest.target, current.day,
+    lot.label + ' · ' + row.name, choice, actor, reverse);
+  const updated = compareLots({ ...sources, control: payload }, canet, huarte, date);
+  const changed = updated.lots.find(item => item.id === lotId)?.rows.find(item => item.name === row.name);
+  if (changed?.cells[3] !== choice.value) throw new ReviewConflict();
+  const table = supabase.from('shared_json_state');
+  const data = { key: keys.control, payload, updated_by: actor.id };
+  const write = controlVersion
+    ? table.update(data).eq('key', keys.control).eq('updated_at', controlVersion)
+    : table.insert(data);
+  const result = await write.select('key').abortSignal(signal);
+  if (result.error?.code === '23505' || (!result.error && !result.data?.length)) throw new ReviewConflict();
+  if (result.error) throw result.error;
+  // Retain already-read references without a second network request after the write.
+  return { ...updated, lots: updated.lots.map(item => {
+    const previous = current.lots.find(old => old.id === item.id);
+    const rows = item.rows.map(r => ({ ...r, lastReview: previous?.rows.find(old => old.name === r.name)?.lastReview }));
+    return { ...item, rows, review: rows.some(needsReview) };
+  }) };
 }
 
 export function comparisonTime(date: Date) {

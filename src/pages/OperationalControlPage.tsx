@@ -2019,7 +2019,8 @@ export default function OperationalControlPage() {
   const incidents = useMemo(() => isService || selectedProcess === 'cierre_comun'
     ? serviceIncidents(records, year, month, isService ? draftFields : serviceRecord?.fields || {})
     : [], [records, year, month, isService, selectedProcess, draftFields, serviceRecord]);
-  const draftManualOverrideKeys = new Set([...parseManualOverrideKeys(currentRecord?.fields), ...overrideEdits]);
+  const draftManualOverrideKeys = useMemo(() =>
+    new Set([...parseManualOverrideKeys(currentRecord?.fields), ...overrideEdits]), [currentRecord?.fields, overrideEdits]);
   const draftChecklist = { ...currentRecord?.checklist, ...checkEdits };
   const draftAttachments = mergeAttachmentsByField(currentRecord?.attachments, attachmentEdits);
   const draftStatus = statusEdit || currentRecord?.status || 'pendiente';
@@ -2515,7 +2516,15 @@ export default function OperationalControlPage() {
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Pérdida Huarte envío (cajas)')] = formatControlQuantity(row.huarteShippingBoxes);
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Total dañados (viales/unid.)')] = formatControlQuantity(row.damageTotal);
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Total pérdida (cajas)')] = formatControlQuantity(row.damageTotalBoxes);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Diferencia albarán vs cierre Lunaris')] = formatControlQuantity(row.albaranDifference);
+      const amount = (column: string, fallback: number) => {
+        const key = fieldKey('ensamblajes_finalizados', rowLabel, column);
+        return selectedProcess === 'ensamblajes' && draftManualOverrideKeys.has(key)
+          ? parseControlNumber(draftFields[key]) ?? fallback : fallback;
+      };
+      const received = amount('Cantidad albarán (viales/unid.)', row.albaranQuantity);
+      const made = amount('Cantidad ensamblada Lunaris', row.assembled);
+      const difference = (received - row.canetOrigin - row.huarteOrigin) / (boxFactor(row.product) || 1) - made;
+      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Diferencia albarán vs cierre Lunaris')] = formatControlQuantity(difference);
     });
     transferSummaryRows.forEach((row) => {
       const rowLabel = `${row.product} · ${row.lot} · ${row.origin} → ${row.destination}`;
@@ -2557,7 +2566,7 @@ export default function OperationalControlPage() {
       values[fieldKey('devoluciones_lunaris', rowLabel, 'Observaciones')] = row.notes || '-';
     });
     return values;
-  }, [assemblySummaryRows, damageSummaryRows, finalizedAssemblyRows, monthlyDamageByProductLot, transferSummaryRows, stockSummaryRows, salesExitSummaryRows, returnSummaryRows]);
+  }, [selectedProcess, draftFields, draftManualOverrideKeys, assemblySummaryRows, damageSummaryRows, finalizedAssemblyRows, monthlyDamageByProductLot, transferSummaryRows, stockSummaryRows, salesExitSummaryRows, returnSummaryRows]);
   const lotOptionsByProduct = useMemo(() => {
     const map = new Map<string, Set<string>>();
     const ensure = (product: string) => {
@@ -2715,7 +2724,13 @@ export default function OperationalControlPage() {
     const cleanFields = (fields: Record<string, string>, overrideKeys: Set<string>) => {
       const nextFields = { ...fields };
       const nextOverrides = new Set(overrideKeys);
+      const corrections: Record<string, string> = {};
       suggestedKeys.forEach((key) => {
+        const last = correctionHistory(fields, key)[0];
+        if (last && !last.reversed && overrideKeys.has(key) && parseControlNumber(fields[key]) === last.after) {
+          corrections[key] = fields[key];
+          return;
+        }
         delete nextFields[key];
         nextOverrides.delete(key);
       });
@@ -2724,6 +2739,7 @@ export default function OperationalControlPage() {
           ...nextFields,
           ...automaticFieldValues,
           ...automaticTableValues,
+          ...corrections,
           [MANUAL_OVERRIDE_KEYS_FIELD]: serializeManualOverrideKeys(nextOverrides),
         },
         overrideKeys: nextOverrides,
@@ -2881,6 +2897,13 @@ export default function OperationalControlPage() {
       if (differences.length) tables.push({ title: 'Cifras manuales distintas del saldo sugerido',
         columns: ['Producto', 'Lote', 'Bodega', 'Manual', 'Sugerido al generar'], rows: differences });
     }
+    const history = Object.keys(fields).filter(key => key.startsWith(CORRECTION_PREFIX))
+      .flatMap(key => correctionHistory(fields, key.slice(CORRECTION_PREFIX.length)));
+    if (history.length) tables.push({
+      title: 'Historial de correcciones desde Comparativa',
+      columns: ['Lote y concepto', 'Antes', 'Después', 'Origen', 'Responsable', 'Fecha', 'Motivo'],
+      rows: history.map(item => [item.description, String(item.before), String(item.after), item.source, item.author, formatDateTime(item.at), item.note]),
+    });
     if (isService) {
       if (incidents.length) tables.push({ title: 'Incidencias frecuentes', columns: ['Desde', 'Incidencia', 'Producto', 'Lote', 'Estado', 'Propuesta', 'Revisión'],
         rows: incidents.map(item => [String(item.opened).replace(/(....)(..)/, '$2/$1'), item.description, item.product, item.lot,
@@ -3949,6 +3972,8 @@ export default function OperationalControlPage() {
                                       setFieldValue,
                                       activeDefinition.color.ring,
                                     )}
+                                    {draftFields[correctionKey(key)] && <CorrectionHistory entries={correctionHistory(draftFields, key)}
+                                      active={hasManualValue} value={parseControlNumber(cellValue)} />}
                                     {table.id === 'stock' && column === 'Stock Lunaris' && hasManualValue && autoValue !== undefined && cellValue !== autoValue &&
                                       <p className="mt-1 rounded bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-900">Manual · Sugerido {autoValue}</p>}
                                   </td>
@@ -4741,24 +4766,30 @@ export function operationalLotValues({
   const albaranDamageEvents = buildAlbaranDamageEvents(albaranesState, canonicalOperationalLotRows);
   const damageByProductLot = buildDamageByProductLot(albaranDamageEvents);
   const finalizedAssemblyRows = buildFinalizedAssemblyRows(assemblyAccumulatedByLot, canetLotes, damageByProductLot, lotAssemblyFinalizations, month, productMetaByCode, traceabilityDossier, year);
-  function reader(process: ProcessKey) {
-    const fields = getRecord(records, process, year, month)?.fields || {};
+  function reader(process: CorrectionTarget['process']) {
+    const record = getRecord(records, process, year, month);
+    const fields = record?.fields || {};
     const manual = parseManualOverrideKeys(fields);
-    return (key: string, value: number) => manual.has(key) ? parseControlNumber(fields[key]) : value;
+    return (key: string, suggested: number): CorrectionTarget => ({
+      process, key, suggested, manual: manual.has(key),
+      value: manual.has(key) ? parseControlNumber(fields[key]) : suggested,
+      history: correctionHistory(fields, key),
+    });
   }
   const stock = reader('inventario_stock');
   const assembly = reader('ensamblajes');
   return {
     stock: stockSummaryRows.map(row => {
       const key = fieldKey('stock', [row.product, row.lot, row.warehouse].join(' · '), 'Stock Lunaris');
-      return { ...row, suggested: row.stock, stock: stock(key, row.stock) };
+      const target = stock(key, row.stock);
+      return { ...row, suggested: row.stock, stock: target.value, target };
     }),
     finalized: finalizedAssemblyRows.map(row => {
       const label = [row.product, row.lot, row.finalizedAt.slice(0, 10)].join(' · ');
       const read = (column: string, value: number) => assembly(fieldKey('ensamblajes_finalizados', label, column), value);
       const damages = (kind: string, canet: number, huarte: number) => {
-        const a = read('Dañados Canet ' + kind + ' (viales/unid.)', canet);
-        const b = read('Dañados Huarte ' + kind + ' (viales/unid.)', huarte);
+        const a = read('Dañados Canet ' + kind + ' (viales/unid.)', canet).value;
+        const b = read('Dañados Huarte ' + kind + ' (viales/unid.)', huarte).value;
         return a == null || b == null ? null : a + b;
       };
       return {
@@ -4771,4 +4802,98 @@ export function operationalLotValues({
       };
     }),
   };
+}
+
+type OperationalCorrection = {
+  id: string;
+  description: string;
+  author: string;
+  authorId: string;
+  at: string;
+  before: number;
+  after: number;
+  wasManual: boolean;
+  source: string;
+  note: string;
+  reversed?: string;
+};
+export type CorrectionTarget = {
+  process: 'inventario_stock' | 'ensamblajes';
+  key: string;
+  suggested: number;
+  value: number;
+  manual: boolean;
+  history: OperationalCorrection[];
+};
+const CORRECTION_PREFIX = '__comparisonHistory.';
+const correctionKey = (key: string) => CORRECTION_PREFIX + key;
+function correctionHistory(fields: Record<string, string>, key: string): OperationalCorrection[] {
+  const raw = fields[correctionKey(key)];
+  if (!raw) return [];
+  try {
+    const entries = JSON.parse(raw);
+    if (Array.isArray(entries) && entries.every(item => item?.id && Number.isFinite(item.after))) return entries;
+  } catch { /* Older records may have invalid metadata. Never replace it on a correction. */ }
+  return [];
+}
+
+function CorrectionHistory({entries, active, value}: {entries: OperationalCorrection[]; active: boolean; value: number}) {
+  const last = entries[0];
+  if (!last) return null;
+  return <details className="mt-1 rounded-lg bg-sky-50 px-2 py-1 text-xs text-sky-950">
+    <summary className="cursor-pointer font-bold">{active && !last.reversed && last.after === value
+      ? 'Corregido desde Comparativa' : 'Historial de Comparativa'}</summary>
+    {entries.map(item => <div key={item.id} className="mt-1 space-y-1 break-words border-t border-sky-200 pt-1">
+      <strong>{item.before} → {item.after} · {item.source}</strong>
+      <p>{item.author} · {formatDateTime(item.at)}</p>
+      {item.note && <p>{item.note}</p>}
+    </div>)}
+  </details>;
+}
+
+// Only an exact, generated cell can be corrected. Keep the audit trail in the
+// same versioned record so the value and its provenance are saved atomically.
+export function correctOperationalCell(
+  state: OperationalMonthlyState | undefined, target: CorrectionTarget, day: string, description: string,
+  choice: { value: number; source: string; note: string }, actor: { id: string; name: string; isAdmin?: boolean },
+  reverse: boolean,
+): OperationalMonthlyState {
+  const [year, month] = day.split('-').map(Number);
+  const base = state ?? { records: [], monthClosures: [] };
+  const { key, process, value, manual, history } = target;
+  if (!actor?.isAdmin || getMonthClosure(base.monthClosures || [], year, month)?.closed
+    || !Number.isFinite(value) || !Number.isFinite(choice.value) || choice.value < 0 || choice.value === value
+    || (process === 'inventario_stock' && !Number.isSafeInteger(choice.value))
+    || !(process === 'inventario_stock' ? /^stock\..+\.Stock Lunaris$/ : /^ensamblajes_finalizados\..+\.Cantidad (ensamblada Lunaris|albarán \(viales\/unid\.\)|caja según albarán)$/).test(key)) {
+    throw new Error('La casilla no admite esta corrección.');
+  }
+  const last = history[0];
+  if (reverse && (!last || last.reversed || !manual || last.after !== value ||
+      choice.value !== (last.wasManual ? last.before : target.suggested))) throw new Error('Ya no se puede deshacer ese cambio.');
+  const record = getRecord(base.records, process, year, month);
+  if (record?.fields?.[correctionKey(key)] && !history.length) throw new Error('No se pudo verificar el historial de la casilla.');
+  const now = new Date(Math.max(Date.now(), timestampMs(record?.updatedAt) + 1)).toISOString();
+  const overrides = parseManualOverrideKeys(record?.fields);
+  const fields = { ...record?.fields };
+  if (reverse && !last.wasManual) {
+    overrides.delete(key);
+    delete fields[key];
+  } else {
+    overrides.add(key);
+    fields[key] = String(choice.value).replace('.', ',');
+  }
+  const change: OperationalCorrection = {
+    id: crypto.randomUUID(), at: now, description, author: actor.name, authorId: actor.id,
+    before: value, after: choice.value, source: choice.source, note: choice.note.trim(), wasManual: manual,
+    reversed: reverse ? last.id : undefined,
+  };
+  fields[correctionKey(key)] = JSON.stringify([change, ...history]);
+  fields[MANUAL_OVERRIDE_KEYS_FIELD] = serializeManualOverrideKeys(overrides);
+  const next = stampProcess(record, {
+    ...record, id: record?.id || createId(), process, year, month, fields,
+    status: record?.status || 'pendiente', reviewed: record?.reviewed ?? false,
+    checklist: record?.checklist || {}, attachments: record?.attachments || {},
+    reportOutdated: true, updatedAt: now, updatedBy: actor.id, updatedByName: actor.name,
+  });
+  return { ...base, records: [...base.records.filter(r => r !== record), next] };
 }
