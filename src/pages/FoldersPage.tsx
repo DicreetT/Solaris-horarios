@@ -202,6 +202,7 @@ const OPERATIONAL_PROCESS_LABELS: Record<string, string> = {
     contabilidad: 'Contabilidad',
     sistemas_analytics: 'Sistemas / Analytics',
     estado_almacen: 'Estado de almacén',
+    atencion_cliente: 'Atención al cliente',
     cierre_comun: 'Cierre común',
 };
 

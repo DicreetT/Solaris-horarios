@@ -1,4 +1,11 @@
-import { boxFactor, productKey as traceProductKey, vialCount } from '../utils/traceability';
+import { OperationalReportActions } from '../components/OperationalReportActions';
+import { finalProcess, mergeReports, reportFields, reportIsCurrent, type CustomReport, type OperationalReport, type ReportPart, type ReportTable } from '../utils/operationalReports';
+import { OperationalCustomerService } from '../components/OperationalCustomerService';
+import { serviceIncidents } from '../utils/operationalCustomerService';
+import { OperationalMarketing } from '../components/OperationalMarketing';
+import { SharedSaveStatus } from '../components/SharedSaveStatus';
+import { stampInventoryFields, mergeInventoryFields } from '../utils/inventoryDailyMerge';
+import { boxFactor, damageBoxEquivalent, productKey as traceProductKey, vialCount } from '../utils/traceability';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -14,6 +21,7 @@ import {
   FileText,
   Lock,
   Monitor,
+  Headset,
   PackageCheck,
   RotateCcw,
   Save,
@@ -56,6 +64,7 @@ type ProcessKey =
   | 'contabilidad'
   | 'sistemas_analytics'
   | 'estado_almacen'
+  | 'atencion_cliente'
   | 'cierre_comun';
 
 type StatusKey = 'pendiente' | 'correcto' | 'revision' | 'critica';
@@ -68,6 +77,9 @@ type ProcessRecord = {
   month: number;
   status: StatusKey;
   reviewed: boolean;
+  reportOutdated?: boolean;
+  _fieldVersions?: Record<string, string>;
+  _fieldVersionBase?: string;
   fields: Record<string, string>;
   checklist: Record<string, boolean>;
   attachments: Record<string, Attachment[]>;
@@ -116,6 +128,7 @@ type OperationalMonthArchive = {
 };
 
 type OperationalMonthlyState = {
+  reports?: OperationalReport[];
   records: ProcessRecord[];
   monthClosures: MonthClosure[];
   operationalClosures?: OperationalMonthArchive[];
@@ -810,7 +823,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       {
         id: 'danados_ensamblaje',
         title: 'Historial de dañados Lunaris por lote',
-        subtitle: 'Resumen mensual descargado desde Albaranes para comparar pérdidas de origen o envío.',
+        subtitle: 'Daños registrados este mes en el historial compartido de Trazabilidad y Albaranes. Se separan producción y envío.',
         columns: [
           'Producto',
           'Lote',
@@ -820,7 +833,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
           'Pérdida envío (cajas)',
           'Total dañados (viales/unid.)',
           'Total pérdida (cajas)',
-          'Informe Albaranes adjunto',
+          'Documentos del historial',
           'Observaciones',
         ],
         rows: ['Línea 1', 'Línea 2', 'Línea 3', 'Línea 4', 'Línea 5'],
@@ -886,7 +899,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       {
         id: 'stock',
         title: 'Stock por producto, lote y bodega',
-        subtitle: 'Prellenado desde la foto publicada por el dashboard de Inventario: Canet, Huarte y subbodegas.',
+        subtitle: 'El saldo sugerido viene del inventario y los movimientos. Las cifras manuales se mantienen. Si difieren del saldo sugerido, verás ambos valores.',
         columns: [
           'Producto',
           'Lote',
@@ -1031,8 +1044,8 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
   sistemas_analytics: {
     key: 'sistemas_analytics',
     index: 7,
-    title: 'Sistemas / Analytics',
-    shortTitle: 'Sistemas',
+    title: 'Sistemas, Analytics y Marketing',
+    shortTitle: 'Marketing',
     responsible: 'Esteban',
     users: ['esteban'],
     icon: Monitor,
@@ -1043,43 +1056,11 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       button: 'bg-blue-700 hover:bg-blue-800',
       ring: 'focus:ring-blue-100 focus:border-blue-500',
     },
-    summary: 'Indicadores mensuales de sistemas y datos útiles de Zoho.',
-    fields: [
-      { id: 'entradas_estado_sistemas', label: 'Entradas revisadas entre sistemas', type: 'status' },
-      { id: 'traspasos_estado_sistemas', label: 'Traspasos revisados entre sistemas', type: 'status' },
-      { id: 'ensamblajes_estado_sistemas', label: 'Ensamblajes revisados entre sistemas', type: 'status' },
-      { id: 'stock_estado_sistemas', label: 'Stock revisado entre sistemas', type: 'status' },
-      { id: 'ventas_estado_sistemas', label: 'Ventas revisadas entre sistemas', type: 'status' },
-      { id: 'diferencias_abiertas_total', label: 'Total diferencias abiertas', type: 'number' },
-      { id: 'comentario_sistemas', label: 'Comentario sistemas/analytics', type: 'textarea' },
-    ],
-    tables: [
-      {
-        id: 'indicadores_mes',
-        title: 'Indicadores del mes',
-        columns: ['Indicador', 'Valor Zoho', 'Valor Lunaris', 'Comentario'],
-        rows: ['Producto más vendido', 'Producto menos vendido', 'Variación frente al mes anterior'],
-      },
-    ],
-    attachments: [
-      'Zoho: Informe de compras a proveedores',
-      'Zoho: Informe de entradas',
-      'Zoho: Informe de ensamblajes',
-      'Zoho: Informe de stock por producto y lote',
-      'Zoho: Informe de facturas emitidas',
-      'Zoho: Informe de pedidos / envíos',
-      'Zoho: Informe de ventas por producto',
-      'Zoho: Informe de traspasos',
-      'Lunaris: Informe de entradas',
-      'Lunaris: Informe de ensamblajes',
-      'Lunaris: Informe de stock por producto y lote',
-      'Lunaris: Informe de salidas por venta',
-      'Lunaris: Informe de traspasos',
-      'Lunaris: Informe de incidencias',
-    ],
+    summary: 'Revisa las ventas y el stock, evalúa la campaña anterior y prepara la del mes siguiente.',
+    attachments: ['Zoho: Informe de ventas por producto'],
     validations: [
-      'Sistemas registra indicadores de Zoho que aporten contexto al cierre mensual.',
-      'Las diferencias operativas se revisan en su propia sección y pasan al cierre común.',
+      'Comprueba que haya stock suficiente para la campaña y que el cupón sea válido para el producto y las fechas.',
+      'Al cierre, compara ventas y margen con el objetivo antes de repetir el descuento.',
     ],
   },
   estado_almacen: {
@@ -1121,9 +1102,31 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       'Toda incidencia debe explicarse en observaciones y quedar registrada antes del cierre común.',
     ],
   },
+  atencion_cliente: {
+    key: 'atencion_cliente',
+    index: 9,
+    title: 'Atención al cliente',
+    shortTitle: 'Atención',
+    responsible: 'Itzi',
+    users: ['itzi'],
+    icon: Headset,
+    color: {
+      text: 'text-cyan-800',
+      border: 'border-cyan-200',
+      soft: 'bg-cyan-50',
+      button: 'bg-cyan-800 hover:bg-cyan-900',
+      ring: 'focus:ring-cyan-100 focus:border-cyan-500',
+    },
+    summary: 'Registra las incidencias frecuentes, el producto y lote afectados y las propuestas de solución para el cierre.',
+    attachments: [],
+    validations: [
+      'Cada incidencia indica si está solucionada y, cuando se conoce, el producto y el lote afectados.',
+      'Las propuestas pendientes se revisan en el cierre común.',
+    ],
+  },
   cierre_comun: {
     key: 'cierre_comun',
-    index: 9,
+    index: 10,
     title: 'Cierre común del mes',
     shortTitle: 'Cierre',
     responsible: 'Thalia',
@@ -1149,6 +1152,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       'Compras necesarias identificadas',
       'Riesgos de stock identificados',
       'Decisiones de marketing registradas',
+      'Incidencias de atención al cliente y propuestas revisadas',
       'Acciones pendientes asignadas',
     ],
     fields: [
@@ -1187,6 +1191,7 @@ const PROCESS_ORDER: ProcessKey[] = [
   'contabilidad',
   'sistemas_analytics',
   'estado_almacen',
+  'atencion_cliente',
   'cierre_comun',
 ];
 
@@ -1228,6 +1233,7 @@ function userMatchesOperationalAlias(userName: string, alias: string) {
 
 function safeState(state: OperationalMonthlyState | undefined | null): OperationalMonthlyState {
   return {
+    reports: Array.isArray(state?.reports) ? state.reports : [],
     records: Array.isArray(state?.records) ? state.records : [],
     monthClosures: Array.isArray(state?.monthClosures) ? state.monthClosures : [],
     operationalClosures: Array.isArray(state?.operationalClosures) ? state.operationalClosures : [],
@@ -1281,6 +1287,7 @@ function stateContentStats(state: OperationalMonthlyState | undefined | null, ye
     ...stats,
     useful:
       stats.fields + stats.checks + stats.attachments + stats.progress > 0 ||
+      !!payload.reports?.length ||
       payload.monthClosures.length > 0 ||
       (payload.operationalClosures || []).length > 0,
   };
@@ -1393,6 +1400,38 @@ function mergeFields(base?: Record<string, string>, incoming?: Record<string, st
   return merged;
 }
 
+// Keep each manual override independent, including when another editor refreshes suggestions.
+function versionedValues(record?: ProcessRecord) {
+  const { [MANUAL_OVERRIDE_KEYS_FIELD]: _keys, ...fields } = record?.fields || {};
+  const overrides = Object.fromEntries([...parseManualOverrideKeys(record?.fields)].map(key => [key, fields[key]]));
+  return {
+    fields, overrides, checklist: record?.checklist || {},
+    status: record?.status || 'pendiente', reviewed: !!record?.reviewed,
+    updatedAt: record?.updatedAt || new Date(0).toISOString(),
+    _fieldVersions: record?._fieldVersions, _fieldVersionBase: record?._fieldVersionBase,
+  };
+}
+
+function stampProcess(previous: ProcessRecord | undefined, next: ProcessRecord): ProcessRecord {
+  const { _fieldVersions, _fieldVersionBase } = stampInventoryFields(versionedValues(previous), versionedValues(next));
+  return { ...next, _fieldVersions, _fieldVersionBase };
+}
+
+function mergeProcessValues(older: ProcessRecord, newer: ProcessRecord) {
+  if (!older._fieldVersions && !newer._fieldVersions) {
+    return { fields: mergeFields(older.fields, newer.fields), checklist: mergeChecklist(older.checklist, newer.checklist) };
+  }
+  const merged = mergeInventoryFields(versionedValues(older), versionedValues(newer));
+  const fields = { ...merged.fields, ...merged.overrides };
+  if (older.fields?.[MANUAL_OVERRIDE_KEYS_FIELD] || newer.fields?.[MANUAL_OVERRIDE_KEYS_FIELD]) {
+    fields[MANUAL_OVERRIDE_KEYS_FIELD] = serializeManualOverrideKeys(new Set(Object.keys(merged.overrides)));
+  }
+  return {
+    fields, checklist: merged.checklist, status: merged.status, reviewed: merged.reviewed,
+    _fieldVersions: merged._fieldVersions, _fieldVersionBase: merged._fieldVersionBase,
+  };
+}
+
 function mergeOperationalControlState(remote: OperationalMonthlyState, local: OperationalMonthlyState): OperationalMonthlyState {
   const safeRemote = safeState(remote);
   const safeLocal = safeState(local);
@@ -1407,11 +1446,17 @@ function mergeOperationalControlState(remote: OperationalMonthlyState, local: Op
     const keepRecord = timestampMs(record.updatedAt) >= timestampMs(current.updatedAt);
     const newer = keepRecord ? record : current;
     const older = keepRecord ? current : record;
+    const merged = mergeProcessValues(older, newer);
+    // A concurrent edit can bring in values that were absent when the newer PDF was prepared.
+    const changed = (a: Record<string, unknown> = {}, b: Record<string, unknown> = {}) =>
+      Object.keys(a).length !== Object.keys(b).length || Object.keys(a).some(k => a[k] !== b[k]);
+    const reportOutdated = !!newer.reportOutdated || (older.updatedAt === newer.updatedAt && !!older.reportOutdated)
+      || changed(merged.fields, newer.fields) || changed(merged.checklist, newer.checklist);
     records.set(key, {
       ...older,
       ...newer,
-      fields: mergeFields(older.fields, newer.fields),
-      checklist: mergeChecklist(older.checklist, newer.checklist),
+      ...merged,
+      reportOutdated,
       attachments: mergeAttachmentsByField(older.attachments, newer.attachments),
       participantProgress: mergeParticipantProgress(older.participantProgress, newer.participantProgress),
     });
@@ -1444,6 +1489,7 @@ function mergeOperationalControlState(remote: OperationalMonthlyState, local: Op
   (safeLocal.operationalClosures || []).forEach(upsertArchive);
 
   return {
+    reports: mergeReports(safeRemote.reports, safeLocal.reports),
     records: Array.from(records.values()),
     monthClosures: Array.from(monthClosures.values()),
     operationalClosures: Array.from(archives.values()).sort((a, b) => (a.year === b.year ? b.month - a.month : b.year - a.year)),
@@ -1455,11 +1501,14 @@ function restoreOperationalSnapshot(current: OperationalMonthlyState, snapshot: 
   const touchedSnapshot = safeState(snapshot);
   return mergeOperationalControlState(current, {
     ...touchedSnapshot,
-    records: touchedSnapshot.records.map((record) => ({
-      ...record,
-      updatedAt: now,
-      updatedByName: userName || record.updatedByName || 'Administración',
-    })),
+    records: touchedSnapshot.records.map((record) => {
+      const existing = getRecord(current.records, record.process, record.year, record.month);
+      return stampProcess(existing, {
+        ...record, fields: mergeFields(existing?.fields, record.fields),
+        checklist: mergeChecklist(existing?.checklist, record.checklist),
+        updatedAt: now, updatedByName: userName || record.updatedByName || 'Administración',
+      });
+    }),
   });
 }
 
@@ -1826,9 +1875,10 @@ export default function OperationalControlPage() {
   const { currentUser } = useAuth();
   const [searchParams] = useSearchParams();
   const { createTodo } = useTodos(currentUser);
-  const [canetMovements] = useInventoryMovementsDB('canet');
-  const [huarteMovements] = useInventoryMovementsDB('huarte');
-  const [canetProductos] = useSharedJsonState<GenericRow[]>(
+  // Reporting must not repair or reassign warehouse movements.
+  const [canetMovements, , loadingCanet, canetSync] = useInventoryMovementsDB('canet', { repairWarehouses: false });
+  const [huarteMovements, , loadingHuarte, huarteSync] = useInventoryMovementsDB('huarte', { repairWarehouses: false });
+  const [canetProductos, , loadingProducts, productsSync] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_productos_v1',
     (canetSeed as any).productos as GenericRow[],
     {
@@ -1838,7 +1888,7 @@ export default function OperationalControlPage() {
       mergeBeforePersist: true,
     },
   );
-  const [canetLotes] = useSharedJsonState<GenericRow[]>(
+  const [canetLotes, , loadingLots, lotsSync] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_lotes_v1',
     (canetSeed as any).lotes as GenericRow[],
     {
@@ -1848,7 +1898,7 @@ export default function OperationalControlPage() {
       mergeBeforePersist: true,
     },
   );
-  const [huarteLotes] = useSharedJsonState<GenericRow[]>(
+  const [huarteLotes, , loadingHLots, hLotsSync] = useSharedJsonState<GenericRow[]>(
     'inventory_huarte_lotes_v1',
     (huarteSeed as any).lotes as GenericRow[],
     {
@@ -1858,7 +1908,7 @@ export default function OperationalControlPage() {
       mergeBeforePersist: true,
     },
   );
-  const [inventoryMonthlyClosures] = useSharedJsonState<InventoryMonthlyCloseSnapshot[]>(
+  const [inventoryMonthlyClosures, , loadingCloses, closesSync] = useSharedJsonState<InventoryMonthlyCloseSnapshot[]>(
     INVENTORY_MONTHLY_CLOSURES_KEY,
     [],
     {
@@ -1869,7 +1919,7 @@ export default function OperationalControlPage() {
       mergeStrategy: mergeInventoryMonthlyCloseSnapshots,
     },
   );
-  const [lotAssemblyFinalizations] = useSharedJsonState<LotAssemblyFinalizationEntry[]>(
+  const [lotAssemblyFinalizations, , loadingFinals, finalsSync] = useSharedJsonState<LotAssemblyFinalizationEntry[]>(
     INVENTORY_CANET_LOT_FINALIZATIONS_KEY,
     [],
     {
@@ -1879,18 +1929,18 @@ export default function OperationalControlPage() {
       mergeBeforePersist: true,
     },
   );
-  const [traceabilityDossier] = useSharedJsonState<TraceabilityDossierState>(
+  const [traceabilityDossier, , loadingTrace, traceSync] = useSharedJsonState<TraceabilityDossierState>(
     'traceability_dossier_v1',
     { suppliers: [], lots: [] },
     {
       userId: currentUser?.id,
       initializeIfMissing: false,
       protectFromEmptyOverwrite: true,
-      mergeBeforePersist: true,
+      mergeIncomingWithLocal: false,
       preferRemoteSnapshot: true,
     },
   );
-  const [albaranesState] = useSharedJsonState<AlbaranesState>(
+  const [albaranesState, , loadingDamages, damagesSync] = useSharedJsonState<AlbaranesState>(
     'albaranes_state_v1',
     { products: [] },
     {
@@ -1901,7 +1951,7 @@ export default function OperationalControlPage() {
       preferRemoteSnapshot: true,
     },
   );
-  const [inventoryStockControlSnapshot] = useSharedJsonState<InventoryStockControlSnapshot | null>(
+  const [inventoryStockControlSnapshot, , loadingStock, stockSync] = useSharedJsonState<InventoryStockControlSnapshot | null>(
     INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY,
     null,
     {
@@ -1912,7 +1962,7 @@ export default function OperationalControlPage() {
       mergeStrategy: mergeLatestInventoryStockSnapshot,
     },
   );
-  const [huarteVisualStockByLotCache] = useSharedJsonState<HuarteVisualStockByLotCache | null>(
+  const [huarteVisualStockByLotCache, , loadingHuarteStock, huarteStockSync] = useSharedJsonState<HuarteVisualStockByLotCache | null>(
     STORAGE_HUARTE_VISUAL_STOCK_BY_LOT,
     null,
     {
@@ -1925,7 +1975,7 @@ export default function OperationalControlPage() {
   const today = new Date();
   const currentUserName = normalize(currentUser?.name || currentUser?.email || '');
   const isAdmin = !!currentUser?.isAdmin || currentUserName.includes('thalia');
-  const [state, setState, loading] = useSharedJsonState<OperationalMonthlyState>(
+  const [state, setState, loading, persistence] = useSharedJsonState<OperationalMonthlyState>(
     'operational_control_monthly_v2',
     EMPTY_STATE,
     {
@@ -1934,6 +1984,8 @@ export default function OperationalControlPage() {
       mergeBeforePersist: true,
       mergeIncomingWithLocal: true,
       mergeStrategy: mergeOperationalControlState,
+      optimisticConcurrency: true,
+      initializeIfMissing: false,
       pollIntervalMs: 8000,
       enableHistory: true,
       maxHistoryEntries: 80,
@@ -1951,12 +2003,28 @@ export default function OperationalControlPage() {
   const isMonthClosed = !!monthClosure?.closed;
   const activeDefinition = PROCESS_DEFINITIONS[selectedProcess];
   const currentRecord = getRecord(records, selectedProcess, year, month);
-  const [draftFields, setDraftFields] = useState<Record<string, string>>({});
-  const [draftManualOverrideKeys, setDraftManualOverrideKeys] = useState<Set<string>>(new Set());
-  const [draftChecklist, setDraftChecklist] = useState<Record<string, boolean>>({});
-  const [draftAttachments, setDraftAttachments] = useState<Record<string, Attachment[]>>({});
-  const [draftStatus, setDraftStatus] = useState<StatusKey>('pendiente');
-  const [draftReviewed, setDraftReviewed] = useState(false);
+  const isMarketing = selectedProcess === 'sistemas_analytics';
+  const isService = selectedProcess === 'atencion_cliente';
+  const hasCustomPanel = isMarketing || isService;
+  const serviceRecord = getRecord(records, 'atencion_cliente', year, month);
+  const previousMonth = month === 1 ? 12 : month - 1;
+  const previousYear = month === 1 ? year - 1 : year;
+  // Overlay only local edits. Incoming saves can update every untouched cell without erasing typing.
+  const [edits, setDraftFields] = useState<Record<string, string>>({});
+  const [overrideEdits, setDraftManualOverrideKeys] = useState<Set<string>>(new Set());
+  const [checkEdits, setDraftChecklist] = useState<Record<string, boolean>>({});
+  const [attachmentEdits, setDraftAttachments] = useState<Record<string, Attachment[]>>({});
+  const [statusEdit, setDraftStatus] = useState<StatusKey>();
+  const draftFields = useMemo(() => ({ ...currentRecord?.fields, ...edits }), [currentRecord?.fields, edits]);
+  const incidents = useMemo(() => isService || selectedProcess === 'cierre_comun'
+    ? serviceIncidents(records, year, month, isService ? draftFields : serviceRecord?.fields || {})
+    : [], [records, year, month, isService, selectedProcess, draftFields, serviceRecord]);
+  const draftManualOverrideKeys = new Set([...parseManualOverrideKeys(currentRecord?.fields), ...overrideEdits]);
+  const draftChecklist = { ...currentRecord?.checklist, ...checkEdits };
+  const draftAttachments = mergeAttachmentsByField(currentRecord?.attachments, attachmentEdits);
+  const draftStatus = statusEdit || currentRecord?.status || 'pendiente';
+  const draftReviewed = !!currentRecord?.reviewed;
+  const hasDraft = !!(Object.keys(edits).length || Object.keys(checkEdits).length || Object.keys(attachmentEdits).length || statusEdit);
   const [noteText, setNoteText] = useState('');
   const [noteAssigneeIds, setNoteAssigneeIds] = useState<string[]>([]);
   const [creatingNoteTask, setCreatingNoteTask] = useState(false);
@@ -1968,7 +2036,7 @@ export default function OperationalControlPage() {
   const [recoveringAttachments, setRecoveringAttachments] = useState(false);
 
   const monthLabel = MONTHS.find((item) => item.value === month)?.label || '';
-  const canEditActiveProcess = canUserEditProcess(activeDefinition, currentUserName, isAdmin);
+  const canEditActiveProcess = !loading && canUserEditProcess(activeDefinition, currentUserName, isAdmin);
   const recordsForMonth = useMemo(
     () => PROCESS_ORDER.map((process) => getRecord(records, process, year, month)).filter(Boolean) as ProcessRecord[],
     [records, year, month],
@@ -1982,7 +2050,29 @@ export default function OperationalControlPage() {
     },
     { pendiente: 0, correcto: 0, revision: 0, critica: 0 },
   );
-  const missingAttachments = PROCESS_ORDER.reduce((total, process) => {
+  // Earlier months keep the original supporting documents and closure workflow.
+  const reportsEnabled = year * 100 + month >= 202612;
+  const isFinal = selectedProcess === finalProcess;
+  const sectionKeys = PROCESS_ORDER.filter(process => process !== finalProcess);
+  const monthReports = (normalizedState.reports || []).filter(r => r.year === year && r.month === month);
+  const activeReport = monthReports.find(r => r.process === selectedProcess);
+  const includedReports = sectionKeys.map(process => monthReports.find(r => r.process === process))
+    .filter((r): r is OperationalReport => !!r && reportIsCurrent(r, recordsForMonth));
+  const needsStock = ['inventario_stock', 'sistemas_analytics'].includes(selectedProcess);
+  const needsMovements = needsStock || ['ensamblajes', 'ventas_salidas', 'traspasos_huarte'].includes(selectedProcess);
+  const sourcesUnavailable = (needsMovements && (loadingCanet || loadingHuarte || canetSync.lastError || huarteSync.lastError
+      || loadingLots || lotsSync.syncError || loadingHLots || hLotsSync.syncError || loadingProducts || productsSync.syncError))
+    || (needsStock && (loadingStock || loadingHuarteStock || stockSync.syncError || huarteStockSync.syncError || loadingCloses || closesSync.syncError))
+    || (['entradas_canet', 'ensamblajes', 'atencion_cliente'].includes(selectedProcess) && (loadingTrace || traceSync.syncError))
+    || (selectedProcess === 'ensamblajes' && (loadingDamages || damagesSync.syncError || loadingFinals || finalsSync.syncError));
+  const reportBlock = !reportsEnabled ? 'Periodo anterior' : isFinal && !isAdmin ? 'Solo administración puede generar el informe final.'
+    : persistence.status === 'saving' ? 'Esperando el guardado…'
+    : persistence.status === 'error' || persistence.syncError ? 'Confirma la sincronización antes de generar el informe.'
+    : sourcesUnavailable ? 'Esperando los datos de la tarjeta. Si hay un error, vuelve a cargar la página.'
+    : isFinal && includedReports.length !== sectionKeys.length ? 'Genera o actualiza los informes pendientes.'
+    : isFinal && (!draftFields.estado_general_mes || !draftFields.resumen_mes?.trim()) ? 'Selecciona el estado general y escribe el resumen del mes.'
+    : '';
+  const missingAttachments = reportsEnabled ? 0 : PROCESS_ORDER.reduce((total, process) => {
     const record = getRecord(records, process, year, month);
     const definition = PROCESS_DEFINITIONS[process];
     return total + definition.attachments.filter((item) => (record?.attachments?.[item] || []).length === 0).length;
@@ -1991,7 +2081,9 @@ export default function OperationalControlPage() {
   const recordsToCorrect = recordsForMonth.filter((record) => {
     if (record.process === 'cierre_comun') return false;
     if (record.status === 'revision' || record.status === 'critica') return true;
+    const definition = PROCESS_DEFINITIONS[record.process];
     return Object.entries(record.fields || {}).some(([key, value]) => (
+      (definition.fields?.some(field => field.id === key) || definition.tables?.some(table => key.startsWith(table.id + '.'))) &&
       normalize(key).includes('diferencia') && !!String(value || '').trim() && String(value).trim() !== '0'
     ));
   });
@@ -2326,7 +2418,7 @@ export default function OperationalControlPage() {
     }
     return [];
   }, [canetDashboardStockMovements, canonicalOperationalLotRows, huarteMovements, huarteVisualStockByLotCache, inventoryMonthlyClosures, inventoryStockControlSnapshot, year, month]);
-  const salesExitSummaryRows = useMemo(() => {
+  const summarizeSales = React.useCallback((year: number, month: number) => {
     const map = new Map<string, {
       product: string;
       lot: string;
@@ -2364,7 +2456,10 @@ export default function OperationalControlPage() {
       || a.lot.localeCompare(b.lot, 'es')
       || a.inventory.localeCompare(b.inventory, 'es')
     ));
-  }, [canetMovements, canonicalOperationalLotRows, huarteMovements, year, month]);
+  }, [canetMovements, canonicalOperationalLotRows, huarteMovements]);
+  const salesExitSummaryRows = useMemo(() => summarizeSales(year, month), [summarizeSales, year, month]);
+  const previousSales = useMemo(() => isMarketing ? summarizeSales(previousYear, previousMonth) : [],
+    [isMarketing, summarizeSales, previousYear, previousMonth]);
   const returnSummaryRows = useMemo(() => (
     [...(canetMovements || []), ...(huarteMovements || [])]
       .filter((movement) => {
@@ -2788,7 +2883,7 @@ export default function OperationalControlPage() {
       values[fieldKey('danados_ensamblaje', rowLabel, 'Pérdida envío (cajas)')] = formatControlQuantity(row.shippingBoxes);
       values[fieldKey('danados_ensamblaje', rowLabel, 'Total dañados (viales/unid.)')] = formatControlQuantity(row.total);
       values[fieldKey('danados_ensamblaje', rowLabel, 'Total pérdida (cajas)')] = formatControlQuantity(row.totalBoxes);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Informe Albaranes adjunto')] = row.documents > 0 ? `${row.documents} evidencia(s)` : 'Sin evidencia adjunta';
+      values[fieldKey('danados_ensamblaje', rowLabel, 'Documentos del historial')] = String(row.documents);
     });
     finalizedAssemblyRows.forEach((row) => {
       const rowLabel = `${row.product} · ${row.lot} · ${row.finalizedAt.slice(0, 10)}`;
@@ -2891,6 +2986,18 @@ export default function OperationalControlPage() {
     );
   }, [canetLotes, canetMovements, huarteLotes, huarteMovements]);
 
+  const serviceLots = useMemo(() => {
+    const lots = new Map(lotOptionsByProduct);
+    if (!isService) return lots;
+    for (const lot of traceabilityDossier?.lots || []) {
+      const code = operationalProductCode(lot.productName);
+      const number = String(lot.lotNumber || '').trim();
+      const options = lots.get(code) || [];
+      if (code && number && !options.includes(number)) lots.set(code, [number, ...options]);
+    }
+    return lots;
+  }, [lotOptionsByProduct, traceabilityDossier, isService]);
+
   const suggestedNoteUsers = useMemo(() => {
     const aliases = activeDefinition.users || [];
     const suggested = USERS.filter((user) => {
@@ -2932,14 +3039,19 @@ export default function OperationalControlPage() {
     }
   }, [searchParams]);
 
-  useEffect(() => {
-    setDraftFields(currentRecord?.fields || {});
-    setDraftManualOverrideKeys(parseManualOverrideKeys(currentRecord?.fields));
-    setDraftChecklist(currentRecord?.checklist || {});
-    setDraftAttachments(currentRecord?.attachments || {});
-    setDraftStatus(currentRecord?.status || 'pendiente');
-    setDraftReviewed(!!currentRecord?.reviewed);
-  }, [currentRecord?.id, currentRecord?.updatedAt, selectedProcess, year, month]);
+  const clearDraft = () => {
+    setDraftFields({});
+    setDraftManualOverrideKeys(new Set());
+    setDraftChecklist({});
+    setDraftAttachments({});
+    setDraftStatus(undefined);
+  };
+  useEffect(clearDraft, [selectedProcess, year, month]);
+
+  const confirmSave = (message: string) => {
+    // SharedSaveStatus offers a retry if the server doesn't acknowledge this write.
+    void persistence.flush().then(() => emitSuccessFeedback(message), () => {});
+  };
 
   const setFieldValue = (key: string, value: string) => {
     if (!canEditActiveProcess) return;
@@ -2953,7 +3065,7 @@ export default function OperationalControlPage() {
     if (!canEditActiveProcess) return;
     setDraftFields((prev) => {
       const key = tableRowsKey(table.id);
-      const extraRows = parseExtraRows(prev[key]);
+      const extraRows = parseExtraRows(prev[key] ?? currentRecord?.fields[key]);
       const nextNumber = table.rows.length + extraRows.length + 1;
       return {
         ...prev,
@@ -3005,9 +3117,8 @@ export default function OperationalControlPage() {
         overrideKeys: nextOverrides,
       };
     };
-    const cleanedDraft = cleanFields(draftFields, draftManualOverrideKeys);
-    setDraftFields(cleanedDraft.fields);
-    setDraftManualOverrideKeys(cleanedDraft.overrideKeys);
+    setDraftFields(Object.fromEntries(Object.entries(edits).filter(([key]) => !suggestedKeys.has(key))));
+    setDraftManualOverrideKeys(new Set([...overrideEdits].filter(key => !suggestedKeys.has(key))));
     const now = new Date().toISOString();
     setState((prev) => {
       const base = safeState(prev);
@@ -3022,7 +3133,7 @@ export default function OperationalControlPage() {
         status: existing?.status || draftStatus,
         reviewed: existing?.reviewed ?? draftReviewed,
         fields: cleanedExisting.fields,
-        checklist: mergeChecklist(existing?.checklist, draftChecklist),
+        checklist: mergeChecklist(existing?.checklist, checkEdits),
         attachments: mergeAttachmentsByField(existing?.attachments, draftAttachments),
         participantProgress: existing?.participantProgress || {},
         updatedAt: now,
@@ -3034,11 +3145,11 @@ export default function OperationalControlPage() {
         ...base,
         records: [
           ...base.records.filter((record) => getRecordKey(record.process, record.year, record.month) !== key),
-          nextRecord,
+          stampProcess(existing, nextRecord),
         ],
       };
     });
-    emitSuccessFeedback('Sugeridos recargados y guardados desde Inventario, Albaranes y movimientos.');
+    confirmSave('Sugeridos recargados y guardados desde Inventario, Albaranes y movimientos.');
   };
 
   const toggleNoteAssignee = (userId: string) => {
@@ -3092,8 +3203,103 @@ export default function OperationalControlPage() {
     }
   };
 
-  const saveProcess = (markReviewed = false) => {
+  const customReport = React.useRef<CustomReport>(null);
+
+  const tableLines = (table: TableDefinition) => {
+    const generated = automaticTableRows.get(table.id) || [];
+    const extras = parseExtraRows(draftFields[tableRowsKey(table.id)]).filter(row => !generated.includes(row));
+    return [...(generated.length ? generated : AUTOMATIC_DATA_TABLE_IDS.has(table.id) ? [] : table.rows), ...extras];
+  };
+
+  const reportTables = (fields: Record<string, string>, checks: Record<string, boolean>) => {
+    const tables: ReportTable[] = [];
+    if (activeDefinition.fields?.length) {
+      tables.push(reportFields('Campos de control', activeDefinition.fields.map(field => [field.label, fields[field.id]])));
+    }
+    if (activeDefinition.checklist?.length) {
+      tables.push(reportFields('Checklist final', activeDefinition.checklist.map(item => [item, checks[item] ? 'Marcado' : 'Sin marcar'])));
+    }
+    if (selectedProcess === 'entradas_canet' && traceabilityEntradasMonth.length) {
+      tables.push({
+        title: 'Recepciones del dossier', columns: ['Producto', 'Lote', 'Fecha', 'Proveedor', 'Albarán', 'Factura Solaris', 'Cant. albarán', 'Recibida', 'Estado', 'Documentos'],
+        rows: traceabilityEntradasMonth.map(({ lot, entry, productCode, supplier, supplierProduct, files }) => [
+          productCode || lot.productName, lot.lotNumber, entry.deliveryDate, supplier?.name, entry.albaranNumber,
+          entry.solarisInvoiceNumber, [entry.deliveryNoteQuantity, supplierProduct?.unit].filter(Boolean).join(' '), entry.quantity,
+          entry.quantityMatchesInvoice === 'no' || String(entry.quantityDifference || '').trim() ? 'A corregir' : lot.status || 'abierto', files,
+        ].map(value => String(value ?? ''))),
+      });
+    }
+    for (const table of activeDefinition.tables || []) {
+      const lines = tableLines(table);
+      const matrix = isStatusMatrix(table.columns);
+      const columns = matrix ? ['Control', 'Estado'] : ['Línea', ...table.columns];
+      const rows = lines.map(row => {
+        const value = (column: string) => fields[fieldKey(table.id, row, column)] || '';
+        if (matrix) return [row, value('estado')];
+        const quantity = (name: string) => parseControlNumber(value(table.columns.find(col => normalize(col).includes(name)) || ''));
+        const zoho = quantity('zoho');
+        const lunaris = quantity('lunaris');
+        return [row, ...table.columns.map(column => {
+          const raw = value(column);
+          if (raw === 'Otro') return value(column + '.otro') || raw;
+          if (!raw && normalize(column).includes('diferencia') && !normalize(column).includes('motivo')
+            && zoho !== null && lunaris !== null) return String(zoho - lunaris);
+          return raw;
+        })];
+      }).filter(row => row.slice(1).some(Boolean));
+      if (rows.length) tables.push({ title: table.title, columns, rows });
+      else tables.push(reportFields(table.title, [['Registros', 'Sin datos registrados']]));
+      if (table.id === 'entradas') {
+        const totals = buildEntradasSummary(table, lines, fields);
+        tables.push(reportFields('Totales de compras', [['Compras Zoho', totals.totalCompras], ['Ingresos Lunaris', totals.ingresadas],
+          ['No ingresaron', totals.noIngresadas], ['Pendientes', totals.pendientes]]));
+      }
+    }
+    if (selectedProcess === 'ensamblajes') {
+      const events = albaranDamageEvents.filter(e => isoDateInMonth(e.createdAt, year, month));
+      if (events.length) tables.push({ title: 'Detalle del historial de dañados', columns: ['Producto', 'Lote', 'Fecha', 'Origen', 'Unidades', 'Cajas equivalentes', 'Comentario', 'Registrado por'],
+        rows: events.map(e => [e.product, e.lot, formatDateTime(e.createdAt), e.kind === 'envio' ? 'Envío' : 'Producción',
+          String(e.quantity), damageBoxEquivalent(e.quantity, boxFactor(e.product)), e.comment, e.createdBy]) });
+    }
+    if (selectedProcess === 'inventario_stock') {
+      const differences = stockSummaryRows.flatMap(row => {
+        const key = fieldKey('stock', [row.product, row.lot, row.warehouse].join(' · '), 'Stock Lunaris');
+        return fields[key] !== String(row.stock) ? [[row.product, row.lot, row.warehouse, fields[key], String(row.stock)]] : [];
+      });
+      if (differences.length) tables.push({ title: 'Cifras manuales distintas del saldo sugerido',
+        columns: ['Producto', 'Lote', 'Bodega', 'Manual', 'Sugerido al generar'], rows: differences });
+    }
+    if (isService) {
+      if (incidents.length) tables.push({ title: 'Incidencias frecuentes', columns: ['Desde', 'Incidencia', 'Producto', 'Lote', 'Estado', 'Propuesta', 'Revisión'],
+        rows: incidents.map(item => [String(item.opened).replace(/(....)(..)/, '$2/$1'), item.description, item.product, item.lot,
+          item.solved ? 'Solucionada' : 'Sin solucionar', item.proposal, !item.proposal ? '' : item.needsReview ? 'Pendiente' : 'Revisada']) });
+      else tables.push(reportFields('Atención al cliente', [['Incidencias', 'Sin incidencias registradas']]));
+      const notes = ['service.Itzi.followup', 'service.Esteban.followup', 'serviceAction', 'serviceLearning'].map(k => fields[k]).filter(Boolean);
+      if (notes.length) tables.push(reportFields('Notas anteriores', notes.map(note => ['Nota', note])));
+    }
+    if (hasCustomPanel) tables.push(...(customReport.current?.tables || []));
+    if (isFinal && recordsToCorrect.length) tables.push(reportFields('Pendiente para cierre común',
+      recordsToCorrect.map(record => [PROCESS_DEFINITIONS[record.process].title, STATUS_META[record.status].label])));
+    if (fields.observaciones) tables.push(reportFields('Observaciones', [['Notas', fields.observaciones]]));
+    const previousFiles = Object.entries(draftAttachments).flatMap(([label, files]) => files.map(file => [label, file.name]));
+    if (previousFiles.length) tables.push(reportFields('Archivos anteriores disponibles en la tarjeta', previousFiles));
+    return tables;
+  };
+
+
+  const saveProcess = (markReviewed = false, requestedReport = false) => {
     if (!canEditActiveProcess) return;
+    if (isService && incidents.some(item => !item.description.trim())) {
+      window.alert('Escribe una descripción para cada incidencia o quita las fichas vacías antes de guardar.');
+      return;
+    }
+    const reportUnavailable = reportBlock || (hasCustomPanel && (!customReport.current || customReport.current.unavailable)
+      ? 'Espera a que se carguen los datos de la tarjeta y vuelve a generar el informe.' : '');
+    if (requestedReport && reportUnavailable) {
+      window.alert(reportUnavailable);
+      return;
+    }
+    const generate = !reportUnavailable && (requestedReport || (markReviewed && !isFinal));
     const nextReviewed = markReviewed || draftReviewed;
     const nextStatus: StatusKey = markReviewed && draftStatus === 'pendiente' ? 'correcto' : draftStatus;
     const now = new Date().toISOString();
@@ -3124,19 +3330,14 @@ export default function OperationalControlPage() {
         },
       };
       const automaticKeys = automaticRefreshKeys();
-      const cleanedExistingFields = { ...(existing?.fields || {}) };
-      automaticKeys.forEach((key) => {
-        delete cleanedExistingFields[key];
-      });
-      const persistedOverrideKeys = new Set(draftManualOverrideKeys);
-      const manualDraftFields = Object.fromEntries(
-        Object.entries(draftFields).filter(([key]) => !automaticKeys.has(key) || persistedOverrideKeys.has(key)),
-      );
-      const nextFields = {
-        ...cleanedExistingFields,
-        ...automaticFieldValues,
-        ...automaticTableValues,
-        ...manualDraftFields,
+      for (const table of activeDefinition.tables || []) automaticKeys.delete(tableRowsKey(table.id));
+      const persistedOverrideKeys = new Set([...parseManualOverrideKeys(existing?.fields), ...overrideEdits]);
+      const enteredFields = { ...existing?.fields, ...edits };
+      // Store suggestions from this card only. Other tables would contaminate the monthly review.
+      const nextFields = hasCustomPanel ? enteredFields : {
+        ...Object.fromEntries(Object.entries(automaticFieldValues).filter(([id]) => activeDefinition.fields?.some(field => field.id === id))),
+        ...Object.fromEntries(Object.entries(automaticTableValues).filter(([id]) => activeDefinition.tables?.some(table => id.startsWith(table.id + '.')))),
+        ...Object.fromEntries(Object.entries(enteredFields).filter(([key]) => !automaticKeys.has(key) || persistedOverrideKeys.has(key))),
         [MANUAL_OVERRIDE_KEYS_FIELD]: serializeManualOverrideKeys(persistedOverrideKeys),
       };
       const nextRecord: ProcessRecord = {
@@ -3147,7 +3348,7 @@ export default function OperationalControlPage() {
         status: nextStatus,
         reviewed: nextReviewed,
         fields: nextFields,
-        checklist: mergeChecklist(existing?.checklist, draftChecklist),
+        checklist: mergeChecklist(existing?.checklist, checkEdits),
         attachments: mergeAttachmentsByField(existing?.attachments, draftAttachments),
         participantProgress,
         updatedAt: now,
@@ -3155,17 +3356,31 @@ export default function OperationalControlPage() {
         updatedByName: currentUser?.name || currentUser?.email || '',
       };
       const key = getRecordKey(selectedProcess, year, month);
+      let reports = base.reports;
+      if (generate) {
+        const part: ReportPart = {
+          process: selectedProcess, title: activeDefinition.index + '. ' + activeDefinition.title,
+          author: nextRecord.updatedByName, responsible: activeDefinition.responsible, generatedAt: now,
+          status: 'Revisión · ' + STATUS_META[effectiveProcessStatus(nextRecord, activeDefinition)].label,
+          reviewers: Object.values(participantProgress).filter(p => p.reviewedAt).map(p => p.reviewedByName || p.label),
+          tables: reportTables(nextFields, nextRecord.checklist),
+        };
+        const parts = isFinal ? [part, ...includedReports.flatMap(r => r.parts)] : [part];
+        reports = mergeReports(reports, [{ year, month, process: selectedProcess, generatedAt: now, parts }]);
+      }
       return {
         ...base,
+        reports,
         records: [
           ...base.records.filter((record) => getRecordKey(record.process, record.year, record.month) !== key),
-          nextRecord,
+          stampProcess(existing, nextRecord),
         ],
       };
     });
-    setDraftStatus(nextStatus);
-    setDraftReviewed(nextReviewed);
-    emitSuccessFeedback(markReviewed ? 'Sección marcada como revisada.' : 'Sección guardada correctamente.');
+    clearDraft();
+    if (generate) confirmSave(isFinal ? 'Informe final guardado en Informes.' : 'Informe guardado en Cierre común.');
+    else if (markReviewed) confirmSave(reportsEnabled && !isFinal ? 'Revisión guardada. Falta generar el informe.' : 'Sección marcada como revisada.');
+    else confirmSave('Sección guardada correctamente.');
   };
 
   const unreviewProcess = () => {
@@ -3201,17 +3416,20 @@ export default function OperationalControlPage() {
         ...base,
         records: [
           ...base.records.filter((record) => getRecordKey(record.process, record.year, record.month) !== key),
-          nextRecord,
+          stampProcess(existing, nextRecord),
         ],
       };
     });
-    setDraftStatus(nextStatus);
-    setDraftReviewed(false);
-    emitSuccessFeedback('Se quitó el completado/revisado de esta sección.');
+    setDraftStatus(undefined);
+    confirmSave('Se quitó el completado/revisado de esta sección.');
   };
 
   const closeMonth = () => {
     if (!isAdmin || isMonthClosed) return;
+    if (hasDraft) {
+      window.alert('Guarda los cambios del cierre antes de cerrar el mes.');
+      return;
+    }
     const confirmed = window.confirm(`¿Cerrar ${monthLabel} de ${year}? Se guardará una foto de cierre del mes.`);
     if (!confirmed) return;
     const now = new Date().toISOString();
@@ -3230,7 +3448,7 @@ export default function OperationalControlPage() {
         },
         { pendiente: 0, correcto: 0, revision: 0, critica: 0 },
       );
-      const snapshotMissingAttachments = PROCESS_ORDER.reduce((total, process) => {
+      const snapshotMissingAttachments = reportsEnabled ? 0 : PROCESS_ORDER.reduce((total, process) => {
         const record = getRecord(base.records, process, year, month);
         const definition = PROCESS_DEFINITIONS[process];
         return total + definition.attachments.filter((item) => (record?.attachments?.[item] || []).length === 0).length;
@@ -3268,7 +3486,7 @@ export default function OperationalControlPage() {
         ].sort((a, b) => (a.year === b.year ? b.month - a.month : b.year - a.year)),
       };
     });
-    emitSuccessFeedback('Cierre operativo guardado y mes bloqueado en lectura.');
+    confirmSave('Cierre operativo guardado y mes bloqueado en lectura.');
   };
 
   const reopenMonth = () => {
@@ -3290,7 +3508,7 @@ export default function OperationalControlPage() {
         monthClosures: [...base.monthClosures.filter((item) => !(item.year === year && item.month === month)), closure],
       };
     });
-    emitSuccessFeedback('Mes reabierto correctamente.');
+    confirmSave('Mes reabierto correctamente.');
   };
 
   const loadHistorySnapshots = async () => {
@@ -3368,7 +3586,7 @@ export default function OperationalControlPage() {
       safeState(snapshot.payload),
       currentUser?.name || currentUser?.email || 'Administración',
     ));
-    emitSuccessFeedback('Copia histórica restaurada. Revisa la información y guarda/recarga si hace falta.');
+    confirmSave('Copia histórica restaurada. Revisa la información y guarda/recarga si hace falta.');
   };
 
   const recoverAttachmentsFromStorage = async () => {
@@ -3449,7 +3667,7 @@ export default function OperationalControlPage() {
               <p className="text-xs font-black uppercase tracking-[0.22em] text-teal-700">Centro de mando / Operación</p>
               <h1 className="mt-1 text-2xl font-black tracking-tight text-slate-950 sm:text-3xl">Control Operativo Mensual Solaris</h1>
               <p className="mt-1 max-w-3xl text-sm font-semibold text-slate-600">
-                Revisión mensual de Zoho, Lunaris y stock físico con responsables, evidencias exactas y cierre bloqueable.
+                Revisión mensual de Zoho, Lunaris y stock físico con informes por tarjeta y cierre común.
               </p>
             </div>
             <div className="flex flex-wrap items-end gap-3">
@@ -3553,7 +3771,7 @@ export default function OperationalControlPage() {
           </section>
         )}
 
-        <section className="grid gap-3 xl:grid-cols-3 2xl:grid-cols-9">
+        <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5 min-[1800px]:grid-cols-10">
           {PROCESS_ORDER.map((process) => {
             const definition = PROCESS_DEFINITIONS[process];
             const record = getRecord(records, process, year, month);
@@ -3594,7 +3812,7 @@ export default function OperationalControlPage() {
         </section>
 
         <section className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_330px]">
-          <div className="space-y-4">
+          <div className="min-w-0 space-y-4">
             <section
               id="operational-control-active-card"
               className={`rounded-xl border bg-white shadow-sm transition ${activeDefinition.color.border} ${focusActiveCard ? 'ring-4 ring-red-300 ring-offset-2' : ''}`}
@@ -3615,7 +3833,7 @@ export default function OperationalControlPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`rounded-full px-3 py-1.5 text-xs font-black uppercase ${activeStatusMeta.badge}`}>{activeStatusMeta.label}</span>
-                    <button
+                    {!hasCustomPanel && <button
                       type="button"
                       onClick={reloadSuggestedValues}
                       disabled={!canEditActiveProcess || (Object.keys(automaticFieldValues).length === 0 && Object.keys(automaticTableValues).length === 0)}
@@ -3623,7 +3841,7 @@ export default function OperationalControlPage() {
                     >
                       <RotateCcw size={17} />
                       Recargar sugeridos
-                    </button>
+                    </button>}
                     <button
                       type="button"
                       onClick={() => saveProcess(false)}
@@ -3675,6 +3893,11 @@ export default function OperationalControlPage() {
                       </span>
                     );
                   })}
+                </div>
+                <div className="mt-3">
+                  {hasDraft && <p className="rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-900">Cambios sin guardar. Pulsa «Guardar sección» antes de cambiar de sección o mes.</p>}
+                  {(!hasDraft || persistence.status === 'error' || persistence.syncError) &&
+                    <SharedSaveStatus persistence={persistence} idleMessage="Pulsa «Guardar sección» para compartir tus cambios con el equipo." />}
                 </div>
                 {activeProgress.length > 1 && activeReviewedCount === activeProgress.length && (
                   <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-black text-emerald-800">
@@ -3855,6 +4078,26 @@ export default function OperationalControlPage() {
                 )}
 
                 {selectedProcess === 'cierre_comun' && (
+                  <section className="rounded-xl border border-cyan-200 bg-cyan-50 p-3 text-sm font-bold text-cyan-950">
+                    <button type="button" className="font-black underline" onClick={() => setSelectedProcess('atencion_cliente')}>
+                      9. Atención al cliente
+                    </button>
+                    <p className="mt-1">Sin solucionar · {incidents.filter(item => !item.solved).length} · Propuestas por revisar · {incidents.filter(item => item.needsReview).length}</p>
+                    {incidents.filter(item => !item.solved || item.needsReview).map(item => (
+                      <div key={item.id} className="mt-2 space-y-1 rounded-lg bg-white p-3 break-words">
+                        <p className="text-xs text-cyan-800">{[
+                          item.solved ? 'Solucionada' : 'Sin solucionar',
+                          PRODUCT_OPTIONS.find(product => product.code === item.product)?.label || item.product,
+                          item.lot && 'Lote ' + item.lot,
+                        ].filter(Boolean).join(' · ')}</p>
+                        <p className="whitespace-pre-wrap">{item.description}</p>
+                        {item.needsReview && <p className="whitespace-pre-wrap font-semibold">Propuesta por revisar · {item.proposal}</p>}
+                      </div>
+                    ))}
+                  </section>
+                )}
+
+                {selectedProcess === 'cierre_comun' && (
                   <section className="rounded-xl border border-red-200 bg-red-50/60 p-3">
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                       <div>
@@ -3886,6 +4129,40 @@ export default function OperationalControlPage() {
                       )}
                     </div>
                   </section>
+                )}
+
+                {isService && (
+                  <OperationalCustomerService
+                    reportRef={customReport}
+                    userId={currentUser?.id}
+                    year={year}
+                    month={month}
+                    fields={draftFields}
+                    incidents={incidents}
+                    products={PRODUCT_OPTIONS}
+                    lots={serviceLots}
+                    newId={() => Date.now() + '-' + createId()}
+                    onChange={setFieldValue}
+                    disabled={!canEditActiveProcess}
+                  />
+                )}
+
+                {isMarketing && (
+                  <OperationalMarketing
+                    reportRef={customReport}
+                    year={year}
+                    month={month}
+                    sales={salesExitSummaryRows}
+                    previousSales={previousSales}
+                    stock={stockSummaryRows}
+                    products={PRODUCT_OPTIONS}
+                    inventoryStatus={loadingCanet || loadingHuarte || loadingStock || loadingHuarteStock ? 'Consultando ventas y stock…'
+                      : canetSync.lastError || huarteSync.lastError || stockSync.syncError || huarteStockSync.syncError ? 'No se pudieron comprobar las ventas y el stock de ambas bodegas.' : ''}
+                    fields={draftFields}
+                    previousFields={getRecord(records, selectedProcess, previousYear, previousMonth)?.fields}
+                    onChange={setFieldValue}
+                    disabled={!canEditActiveProcess}
+                  />
                 )}
 
                 {activeDefinition.fields && activeDefinition.fields.length > 0 && (
@@ -3943,12 +4220,7 @@ export default function OperationalControlPage() {
                 {activeDefinition.tables?.map((table) => {
                   const statusMatrix = isStatusMatrix(table.columns);
                   const generatedRows = automaticTableRows.get(table.id) || [];
-                  const isAutomaticDataTable = AUTOMATIC_DATA_TABLE_IDS.has(table.id);
-                  const extraRows = parseExtraRows(draftFields[tableRowsKey(table.id)])
-                    .filter((row) => !generatedRows.includes(row));
-                  const rows = generatedRows.length > 0
-                    ? [...generatedRows, ...extraRows]
-                    : [...(isAutomaticDataTable ? [] : table.rows), ...extraRows];
+                  const rows = tableLines(table);
                   const canAddRows = tableSupportsExtraRows(table) && generatedRows.length === 0;
                   return (
                   <section key={table.id} className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -4065,6 +4337,8 @@ export default function OperationalControlPage() {
                                       setFieldValue,
                                       activeDefinition.color.ring,
                                     )}
+                                    {table.id === 'stock' && column === 'Stock Lunaris' && hasManualValue && autoValue !== undefined && cellValue !== autoValue &&
+                                      <p className="mt-1 rounded bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-900">Manual · Sugerido {autoValue}</p>}
                                   </td>
                                 );
                               })}
@@ -4108,11 +4382,21 @@ export default function OperationalControlPage() {
                   );
                 })}
 
+                {reportsEnabled && attachmentCount(draftAttachments) > 0 && (
+                  <details className="rounded-xl border border-slate-200 bg-white p-3 text-sm text-slate-800">
+                    <summary className="cursor-pointer font-bold">Archivos anteriores · {attachmentCount(draftAttachments)}</summary>
+                    {Object.entries(draftAttachments).map(([label, files]) => files.length > 0 && <div key={label} className="mt-3">
+                      <p className="font-bold">{label}</p>
+                      {files.map(file => <a className="block break-all text-teal-800 underline" key={file.url} href={file.url} target="_blank" rel="noreferrer">{file.name}</a>)}
+                    </div>)}
+                  </details>
+                )}
+                {!reportsEnabled && (activeDefinition.attachments.length > 0 || Object.keys(draftAttachments).length > 0) && (
                 <section className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                   <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="flex items-center gap-2">
                       <FileText size={18} className="text-slate-700" />
-                      <h3 className="text-sm font-black uppercase tracking-[0.16em] text-slate-700">Adjuntos requeridos con nombre exacto</h3>
+                      <h3 className="text-sm font-black uppercase tracking-[0.16em] text-slate-700">{isMarketing ? 'Informe de ventas y adjuntos anteriores' : 'Adjuntos requeridos con nombre exacto'}</h3>
                     </div>
                     {canEditActiveProcess && (
                       <button
@@ -4127,7 +4411,7 @@ export default function OperationalControlPage() {
                     )}
                   </div>
                   <div className="grid gap-3 lg:grid-cols-2">
-                    {activeDefinition.attachments.map((item) => {
+                    {Array.from(new Set([...activeDefinition.attachments, ...Object.keys(draftAttachments)])).map((item) => {
                       const files = draftAttachments[item] || [];
                       return (
                         <div key={item} className="rounded-xl border border-slate-200 bg-white p-3">
@@ -4175,6 +4459,7 @@ export default function OperationalControlPage() {
                     })}
                   </div>
                 </section>
+                )}
 
                 <section className="rounded-xl border border-slate-200 bg-white p-3">
                   <h3 className="mb-3 text-sm font-black uppercase tracking-[0.16em] text-slate-700">Observaciones</h3>
@@ -4187,6 +4472,59 @@ export default function OperationalControlPage() {
                     placeholder="Notas, explicación de diferencias, decisiones o contexto del mes..."
                   />
                 </section>
+
+                {reportsEnabled && (
+                  <section className="space-y-3 rounded-xl border border-teal-200 bg-teal-50/60 p-4 text-sm text-teal-950">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="flex items-center gap-2 font-black"><FileText size={18} />
+                        {isFinal ? 'Informes del mes' : 'Informe de la tarjeta'} · {monthLabel} {year}
+                      </h3>
+                      {isFinal && <span className="rounded-full bg-white px-3 py-1 text-xs font-bold">{includedReports.length} de {sectionKeys.length} al día</span>}
+                    </div>
+                    {isFinal && <div className="divide-y divide-teal-100 rounded-xl border border-teal-100 bg-white px-3">
+                      {sectionKeys.map(process => {
+                        const def = PROCESS_DEFINITIONS[process];
+                        const report = monthReports.find(r => r.process === process);
+                        const ready = report && reportIsCurrent(report, recordsForMonth);
+                        return <div key={process} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                          <button type="button" className="text-left font-bold hover:underline" onClick={() => {
+                            if (!hasDraft || window.confirm('Hay cambios sin guardar en el cierre. ¿Salir sin guardarlos?')) setSelectedProcess(process);
+                          }}>{def.index}. {def.title}</button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={ready ? 'text-xs text-teal-800' : 'text-xs font-bold text-amber-900'}>
+                              {!report ? 'Pendiente de generar' : !ready ? 'Actualizar informe' : formatDateTime(report.generatedAt)}
+                            </span>
+                            {report && <OperationalReportActions report={report} label={ready ? 'Descargar PDF' : 'PDF anterior'} />}
+                          </div>
+                        </div>;
+                      })}
+                    </div>}
+                    <p className="text-xs leading-5">
+                      {isFinal ? 'El informe final reúne las nueve tarjetas y este cierre. Administración puede generarlo y descargarlo desde Informes sin cerrar el mes.'
+                        : 'Cuando termines, genera el PDF para guardar lo que ves y enviarlo al cierre común. También se genera al marcar la tarjeta como revisada.'}
+                    </p>
+                    {activeReport && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-100 bg-white p-3">
+                      <div>
+                        <p className="font-bold">{isFinal ? 'Informe final' : 'Informe generado'} · {formatDateTime(activeReport.generatedAt)}</p>
+                        <p className="text-xs">{activeReport.parts[activeReport.parts.length - 1].author} · {activeReport.parts.length} {isFinal ? 'tarjetas' : 'tarjeta'}</p>
+                        {(hasDraft || !reportIsCurrent(activeReport, recordsForMonth)) &&
+                          <p className="text-xs font-bold text-amber-900">Hay cambios posteriores. Vuelve a generar el informe.</p>}
+                        {persistence.status === 'saving' && <p role="status">Guardando en el servidor…</p>}
+                        {persistence.status === 'error' && <p role="alert">Pendiente de sincronizar. Reintenta el guardado.</p>}
+                      </div>
+                      <OperationalReportActions report={activeReport} />
+                    </div>}
+                    {(!isFinal || isAdmin) && <div className="flex flex-wrap items-center gap-3">
+                      <button type="button" disabled={!canEditActiveProcess || !!reportBlock}
+                        onClick={() => saveProcess(false, true)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-teal-800 px-4 py-2.5 font-bold text-white hover:bg-teal-900 disabled:cursor-not-allowed disabled:opacity-50">
+                        <FileCheck2 size={17} />{isFinal ? 'Generar informe final' : 'Generar informe'}
+                      </button>
+                      {reportBlock && <span className="text-xs font-semibold text-amber-900">{reportBlock}</span>}
+                    </div>}
+                    <p className="text-xs">El PDF conserva los datos del momento de generación. Si cambia el inventario u otra fuente, revisa y vuelve a generar la tarjeta afectada.</p>
+                  </section>
+                )}
 
                 <section className="rounded-xl border border-slate-200 bg-white p-3">
                   <h3 className="mb-2 text-sm font-black uppercase tracking-[0.16em] text-slate-700">Validación esperada</h3>
@@ -4208,7 +4546,7 @@ export default function OperationalControlPage() {
                         <p className="text-sm font-semibold text-slate-600">
                           {isMonthClosed
                             ? `Cerrado por ${monthClosure?.closedByName || 'administración'} el ${formatDateTime(monthClosure?.closedAt)}.`
-                            : 'Al cerrar, se guarda una foto del mes y los adjuntos se conservan para descarga.'}
+                            : 'El cierre guarda una copia del mes. Generar el informe final y cerrar el mes son acciones independientes.'}
                         </p>
                       </div>
                       {isMonthClosed ? (
@@ -4257,7 +4595,7 @@ export default function OperationalControlPage() {
                 })}
               </div>
               <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm font-bold text-amber-900">
-                Adjuntos pendientes: {missingAttachments}
+                {reportsEnabled ? `Informes al día · ${includedReports.length} de ${sectionKeys.length}` : `Adjuntos pendientes · ${missingAttachments}`}
               </div>
             </section>
 
@@ -4285,7 +4623,7 @@ export default function OperationalControlPage() {
               <h3 className="text-sm font-black uppercase tracking-[0.16em] text-slate-700">Próximas acciones</h3>
               <div className="mt-3 space-y-2 text-sm font-semibold text-slate-600">
                 <p className="rounded-lg bg-slate-50 px-3 py-2">Revisar secciones en amarillo antes de cierre.</p>
-                <p className="rounded-lg bg-slate-50 px-3 py-2">Adjuntar todos los informes exactos solicitados.</p>
+                <p className="rounded-lg bg-slate-50 px-3 py-2">{reportsEnabled ? 'Generar cada informe y revisar el cierre común.' : 'Revisar los archivos del mes.'}</p>
                 <p className="rounded-lg bg-slate-50 px-3 py-2">Cerrar el mes desde Cierre común cuando todo esté validado.</p>
               </div>
             </section>

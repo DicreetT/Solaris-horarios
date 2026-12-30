@@ -1,3 +1,4 @@
+import { OperationalFinalReport } from '../components/OperationalReportActions';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BriefcaseBusiness,
@@ -544,6 +545,10 @@ export default function FinanceOperationsPage() {
           handleCreatePromotion={handleCreatePromotion}
           navigate={navigate}
         />
+      )}
+
+      {activeView === 'informes' && effectiveUser?.isAdmin && (
+        <OperationalFinalReport monthKey={monthKey} userId={effectiveUserId} />
       )}
 
       {activeView === 'informes' && isOperationsContext && (
@@ -1362,7 +1367,7 @@ function ReportsView({
         <div className="mt-4 grid gap-3 md:grid-cols-2">
           {currentMonthReports.length === 0 && (
             <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-sm font-semibold text-slate-500 md:col-span-2">
-              No hay informes guardados para este mes.
+              No hay informes manuales guardados para este mes.
             </p>
           )}
           {currentMonthReports.map((report) => (

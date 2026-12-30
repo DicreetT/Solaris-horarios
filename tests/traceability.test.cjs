@@ -20,6 +20,22 @@ test('Viales enteros, presentaciones y restos de cajas', () => {
   assert.equal(lotBalance(121543, 20, 4740, 0, 0, false).loose, 3);
 });
 
+test('Los daños se muestran como cajas equivalentes sin redondear a cajas enteras', () => {
+  const { damageBoxEquivalent } = rules;
+  assert.equal(damageBoxEquivalent(15, boxFactor('SV')), '0,75 cajas');
+  assert.equal(damageBoxEquivalent(1, boxFactor('ENT')), '0,05 cajas');
+  assert.equal(damageBoxEquivalent(20, 20), '1 caja');
+  assert.equal(damageBoxEquivalent(35, 20), '1,75 cajas (1 caja + 15 viales)');
+  assert.equal(damageBoxEquivalent(1001, 20), '50,05 cajas (50 cajas + 1 vial)');
+  assert.equal(damageBoxEquivalent(0, 20), '0 cajas');
+  for (const product of ['Aviro Vital', 'Khala', 'Regenerium']) {
+    assert.equal(damageBoxEquivalent(15, boxFactor(product)), '15 cajas');
+  }
+  assert.equal(damageBoxEquivalent(1, 1), '1 caja');
+  assert.equal(damageBoxEquivalent(1, 0), '');
+  assert.equal(damageBoxEquivalent(1.5, 20), '');
+});
+
 test('El cierre usa cajas buenas y separa incidencias del envío', () => {
   assert.deepEqual(lotBalance(1000, 20, 40, 15, 20, false), {
     boxes: 50, loose: 0, goodVials: 985, goodLoose: 5, capacity: 49, potential: 9, difference: 185, usable: 39,

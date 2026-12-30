@@ -1,0 +1,350 @@
+// Run against local Vite with PLAYWRIGHT_MODULE pointing to playwright/test if needed.
+// Every non-local HTTP/WebSocket request is intercepted; no real records are accessed.
+const { chromium, expect } = require(process.env.PLAYWRIGHT_MODULE || 'playwright/test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const ts = require('typescript');
+const constants = {};
+new Function('exports', ts.transpileModule(fs.readFileSync('src/constants.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText)(constants);
+const env = fs.readFileSync('.env', 'utf8');
+const host = new URL(env.match(/VITE_SUPABASE_URL\s*=\s*["']?([^\s"']+)/)[1]).hostname;
+const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:5173';
+const key = 'operational_control_monthly_v2';
+const urlFor = (year, month) => origin + '/control-operativo?process=sistemas_analytics&year=' + year + '&month=' + month;
+const records = new Map();
+const put = (key, payload) => records.set(key, {key, payload, updated_at: String(++revision)});
+let revision = 0, fail = false, races = 0;
+let collide = false, releaseWrite;
+const issues = [];
+put(key, { records: [{
+  id:'legacy', year:2026, month:12, process:'ventas_salidas', status:'pendiente', reviewed:false,
+  updatedAt:'2026-01-01T10:00:00Z', fields:{observaciones:'Texto anterior', ventas_mes_zoho:'4'}, checklist:{}, attachments:{},
+}], monthClosures: [] });
+put('finance_operations_v1', { promotions: [
+  { id: 'one', name: 'Fidelidad', kind: 'coupon', status: 'active', couponCode: 'ENERO' },
+  { id: 'two', name: 'Pasado', kind: 'coupon', status: 'active', endDate: '2000-01-01' },
+  { id: 'three', name: 'Promo', kind: 'promotion', status: 'active' },
+] });
+put('inventory_stock_control_snapshot_v1', { canetVisibleStockRows: [
+  { producto: 'AV', lote: 'A07', bodega: 'CANET', stock: 50 },
+  { producto: 'SV', lote: 'A37', bodega: 'CANET', stock: 100 },
+] });
+const movements = [
+  ['canet','2026-11-09','AV',3], ['canet','2026-12-02','AV',2], ['canet','2026-12-10','SV',8],
+  ['huarte','2026-12-12','SV',4], ['canet','2027-01-10','AV',9], ['canet','2026-12-10','AV',70,'Traspaso'],
+].map(([inventory_id, fecha, producto, cantidad, tipo_movimiento = 'Venta'], id) => ({
+  id: id+1, inventory_id, fecha, producto, cantidad, cantidad_signed: -cantidad, bodega: inventory_id.toUpperCase(),
+  tipo_movimiento, lote: producto === 'AV' ? 'A07' : 'A37', afecta_stock:'SI',
+}));
+const save = page => page.getByRole('button', { name: 'Guardar sección', exact: true }).click();
+const confirmed = page => expect(page.getByText('Cambios guardados en el servidor.', { exact: true })).toBeVisible();
+const fields = () => records.get(key).payload.records.find(r => r.month === 12 && r.process === 'sistemas_analytics').fields;
+async function testService(openUser) {
+  const people = ['Itzi', 'Esteban'];
+  const pages = await Promise.all(people.map(openUser));
+  const serviceUrl = (y,m) => urlFor(y,m).replace('sistemas_analytics','atencion_cliente');
+  const orders = ['one','two','three','transfer'].map(id => ({
+    id, status:'DESPACHADO', movementType:id === 'transfer' ? 'traspaso' : 'venta', lastChangedAt:'2026-12-10T12:00:00Z',
+  }));
+  put('facturacion_archive_v1', [{dateKey:'2026-12-10',orders}]);
+  put('facturacion_orders_v1', orders);
+  put('inventory_delivery_receipts_v1', {'order:one':{received:true}, 'order:two':{received:true}});
+  const [itzi, esteban] = pages;
+  put('traceability_dossier_v1', {lots:[{id:'sample',productName:'Solar Vital',lotNumber:'A37'}]});
+  await Promise.all(pages.map(page => page.goto(serviceUrl(2026,12))));
+  const description = page => page.getByLabel('¿Qué incidencia se repite?');
+  const proposal = page => page.getByLabel('Sugerencia de solución');
+  const review = page => page.getByLabel('Propuesta revisada');
+  const add = page => page.getByRole('button',{name:'Añadir incidencia'}).click();
+  await expect(itzi.getByText('Incidencias frecuentes',{exact:true})).toBeVisible({timeout:15000});
+  await expect(itzi.getByRole('button',{name:/9[.] Atención Atención al cliente Itzi/})).toBeVisible();
+  await expect(itzi.getByText('Atención del equipo',{exact:true})).toHaveCount(0);
+  await itzi.getByText('Consultar envíos a clientes del mes').click();
+  await expect(itzi.getByText('Despachados',{exact:true}).locator('..')).toContainText('3');
+  await expect(itzi.getByText('Por confirmar',{exact:true}).locator('..')).toContainText('1');
+  await add(itzi);
+  await description(itzi).fill('Viales abiertos');
+  const product = itzi.getByLabel(/^Producto asociado/);
+  const lot = itzi.getByLabel('Lote asociado');
+  await expect(lot).toBeDisabled();
+  await product.selectOption('SV');
+  await expect(itzi.locator('datalist option[value="A37"]')).toHaveCount(1);
+  await lot.fill('A37');
+  await product.selectOption('AV');
+  await expect(lot).toHaveValue('');
+  await product.selectOption('SV');
+  await expect(lot).toHaveValue('A37');
+  await proposal(itzi).fill('Revisar el precinto');
+  await itzi.getByLabel('Estado de la incidencia').selectOption('yes');
+  await add(esteban);
+  await description(esteban).fill('Retrasos en el reparto');
+  releaseWrite = undefined;
+  collide = true;
+  await Promise.all([itzi.getByRole('button',{name:'Marcar revisado',exact:true}).click(),save(esteban)]);
+  await Promise.all(pages.map(confirmed));
+  await itzi.reload();
+  await expect(description(itzi)).toHaveCount(2);
+  await expect(itzi.getByText('Sin solucionar · 1',{exact:true})).toBeVisible();
+  await expect(itzi.getByText('Propuestas por revisar · 1',{exact:true})).toBeVisible();
+  await expect(itzi.getByText('Itzi: Revisado',{exact:true})).toBeVisible();
+  await expect(review(itzi)).not.toBeChecked();
+  const panel = itzi.getByText('Incidencias frecuentes',{exact:true}).locator('../..');
+  if (process.env.MARKETING_PREVIEW) await panel.screenshot({path:'/tmp/itzi-incidents.png'});
+  await itzi.setViewportSize({width:390,height:844});
+  await expect.poll(async () => {
+    const box = await panel.boundingBox();
+    return box.x + box.width;
+  }).toBeLessThanOrEqual(390);
+  await itzi.getByRole('button',{name:/10[.] Cierre Cierre común del mes/}).click();
+  await expect(itzi.getByText(/Sin solucionar · 1 · Propuestas por revisar · 1/)).toBeVisible();
+  await expect(itzi.getByText('Solucionada · Solar Vital · Lote A37')).toBeVisible();
+  await expect(itzi.getByText('Propuesta por revisar · Revisar el precinto')).toBeVisible();
+  await itzi.goto(serviceUrl(2027,1));
+  await expect(description(itzi)).toHaveCount(2);
+  await review(itzi).check();
+  await save(itzi);
+  await confirmed(itzi);
+  await esteban.goto(serviceUrl(2027,2));
+  await expect(description(esteban)).toHaveCount(1);
+  await expect(description(esteban)).toHaveValue('Retrasos en el reparto');
+  await esteban.goto(serviceUrl(2026,12));
+  await expect(esteban.getByText('Propuestas por revisar · 1',{exact:true})).toBeVisible();
+  await Promise.all(pages.map(page => page.context().close()));
+  releaseWrite = undefined;
+  races = 0;
+  console.log('PASS: Itzi, concurrent incidents, product and lot, delivery counts, common close and cross-month review');
+}
+async function testReports(openUser) {
+  // A legacy dispatch must stay untouched while preparing operational reports.
+  movements.push({ ...movements[0], id: 901, bodega: 'MIMEDICO', cliente: 'MIMEDICO', source: 'facturacion' });
+  const page = await openUser('Thalia');
+  const controls = 'operational_control_monthly_v2';
+  const names = ['entradas_canet', 'traspasos_huarte', 'ensamblajes', 'inventario_stock', 'ventas_salidas',
+    'contabilidad', 'sistemas_analytics', 'estado_almacen', 'atencion_cliente'];
+  const go = async name => {
+    await page.goto(urlFor(2026, 12).replace('sistemas_analytics',name));
+    await expect(page.getByPlaceholder(/Notas, explicación/)).toBeVisible({timeout:15000});
+  };
+  const button = name => page.getByRole('button',{name, exact:true});
+  const reader = page.getByRole('dialog');
+  const openReport = () => button('Abrir informe');
+  const reports = () => records.get(controls).payload.reports || [];
+  const report = name => reports().find(r=>r.process===name);
+  const generate = async (name, action = 'Generar informe') => {
+    const at = report(name)?.generatedAt;
+    await expect(button(action)).toBeEnabled({timeout:10000});
+    await button(action).click();
+    await expect.poll(()=>report(name)?.generatedAt).toBeTruthy();
+    await expect.poll(()=>report(name)?.generatedAt).not.toBe(at);
+    await confirmed(page);
+  };
+  page.on('dialog', async dialog=>{issues.push(dialog.message());await dialog.dismiss()});
+  await go('cierre_comun');
+  await expect(button('Generar informe final')).toBeDisabled();
+  for (const name of names) {
+    await go(name);
+    await expect(page.locator('input[type=file]')).toHaveCount(0);
+    await page.getByPlaceholder(/Notas, explicación/).fill('Comentario ' + name);
+    if (name==='estado_almacen') await page.getByRole('radio').first().check();
+    if (name==='sistemas_analytics') await expect(page.getByText('Cupones activos hoy (1)')).toBeVisible();
+    if (name==='atencion_cliente') await expect(page.getByText('Despachados',{exact:true})).toBeAttached();
+    await generate(name,name==='estado_almacen'?'Marcar revisado':'Generar informe');
+    assert.ok(JSON.stringify(report(name)).includes('Comentario ' + name));
+    await openReport().click();
+    await expect(reader).toContainText('Comentario ' + name);
+    if (name==='inventario_stock') {
+      await page.setViewportSize({width:390,height:844});
+      await expect(reader.getByText('Stock por producto, lote y bodega')).toBeVisible();
+      assert.ok(await reader.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (process.env.READER_PREVIEW) await page.screenshot({path:process.env.READER_PREVIEW + '/mobile.png'});
+      await page.setViewportSize({width:1440,height:1000});
+    }
+    await page.keyboard.press('Escape');
+    await expect(reader).toHaveCount(0);
+  }
+  assert.equal(reports().length,9);
+  await go('cierre_comun');
+  await expect(page.getByText('9 de 9 al día')).toBeVisible();
+  await openReport().first().click();
+  await expect(reader).toContainText('Comentario entradas_canet');
+  await button('Cerrar informe').click();
+  await page.getByLabel('Estado general del mes').selectOption('Correcto');
+  await page.getByLabel('Resumen del mes').fill('Revisión de existencias terminada');
+  await generate('cierre_comun','Generar informe final');
+  const finalReport = report('cierre_comun');
+  assert.equal(finalReport.parts.length,10);
+  assert.equal(records.get(controls).payload.monthClosures.length,0);
+  assert.ok(JSON.stringify(finalReport).includes('Revisión de existencias terminada'));
+  assert.ok(JSON.stringify(finalReport).includes('Fidelidad'));
+  assert.ok(JSON.stringify(finalReport).includes('Limpieza y orden'));
+  assert.ok(JSON.stringify(finalReport).includes('Envíos a clientes del mes'));
+  await page.reload();
+  await expect(page.getByText(/Informe final · /)).toBeVisible();
+  await page.goto(origin+'/finanzas-operativas?view=informes');
+  const month = page.locator('input[type=month]').first();
+  await month.fill('2026-12');
+  await expect(page.getByText('Informe final de Control operativo · 2026-12')).toBeVisible();
+  await openReport().click();
+  await expect(reader.locator('article')).toHaveCount(10);
+  await reader.getByRole('combobox').selectOption('7');
+  await expect(reader.getByRole('heading', {name:'7. Sistemas, Analytics y Marketing',exact:true})).toBeInViewport();
+  if (process.env.READER_PREVIEW) await page.screenshot({path:process.env.READER_PREVIEW + '/desktop.png'});
+  const file=page.waitForEvent('download',{timeout:10000});
+  await reader.getByRole('button',{name:'Descargar PDF'}).click();
+  const download=await file;
+  assert.equal(download.suggestedFilename(),'Lunaris-2026-12-cierre_comun.pdf');
+  if (process.env.TEST_REPORT_PDF) await download.saveAs(process.env.TEST_REPORT_PDF);
+  await button('Cerrar informe').click();
+  await month.fill('2027-01');
+  await expect(page.getByText('Informe final de Control operativo · 2026-12')).toHaveCount(0);
+  await go('inventario_stock');
+  await page.getByPlaceholder(/Notas, explicación/).fill('Cambio pendiente de revisar');
+  await save(page);
+  await confirmed(page);
+  await go('cierre_comun');
+  await expect(page.getByText('8 de 9 al día')).toBeVisible();
+  await expect(button('Generar informe final')).toBeDisabled();
+  assert.equal(reports().length,10);
+  assert.ok(!JSON.stringify(report('cierre_comun')).includes('Cambio pendiente de revisar'));
+  assert.deepEqual(issues,[]);
+  await page.context().close();
+  console.log('PASS: nine cards, common close, monthly PDF, reload, report period, stale report');
+}
+
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const pages = [];
+    async function openUser(name) {
+      const person = constants.USERS.find(user => user.name === name);
+      const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const user = { id: person.id, email: person.email, role: 'authenticated', aud: 'authenticated', app_metadata: { provider: 'email' }, user_metadata: {}, created_at: new Date().toISOString() };
+      const token = [{ alg: 'HS256', typ: 'JWT' }, { sub: user.id, exp, role: 'authenticated' }, 'fixture'].map(x => Buffer.from(typeof x === 'string' ? x : JSON.stringify(x)).toString('base64url')).join('.');
+      await context.addInitScript(({ key, session }) => localStorage.setItem(key, JSON.stringify(session)), { key: `sb-${host.split('.')[0]}-auth-token`, session: { access_token: token, refresh_token: 'fixture', expires_at: exp, expires_in: 3600, token_type: 'bearer', user } });
+      await context.routeWebSocket('**/*', ws => ws.close());
+      await context.route('**/*', async route => {
+        const request = route.request(), url = new URL(request.url());
+        if (url.origin === origin) return route.continue();
+        if (url.hostname !== host) return route.abort();
+        const send = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+        if (url.pathname === '/auth/v1/user') return send(user);
+        if (url.pathname === '/rest/v1/inventory_movements') {
+          if (!['GET','HEAD'].includes(request.method())) issues.push('Unexpected movement write: ' + request.method());
+          return send(movements.filter(m => 'eq.'+m.inventory_id === url.searchParams.get('inventory_id')));
+        }
+        if (url.pathname !== '/rest/v1/shared_json_state') return send([]);
+        const method = request.method(), body = method === 'GET' ? null : request.postDataJSON();
+        const id = url.searchParams.get('key')?.replace(/^eq\./, '') || body?.key;
+        if (id === key && fail) return send({message:'Offline'}, 503);
+        if (method === 'GET') return send(records.get(id) || null);
+        // Force two writes based on the exact same version, regardless of browser speed.
+        if (id === key && collide) {
+          if (!releaseWrite) await new Promise(resolve => { releaseWrite = resolve; });
+          else { collide = false; releaseWrite(); }
+        }
+        if (method === 'PATCH' && url.searchParams.get('updated_at') !== 'eq.'+records.get(id)?.updated_at) {
+          races++;
+          return send([]);
+        }
+        if (method === 'POST' && records.has(id)) return send({ code: '23505' }, 409);
+        put(id, body.payload);
+        return send([{key:id}]);
+      });
+      const page = await context.newPage();
+      page.on('pageerror', error => issues.push(error.message));
+      return page;
+    }
+    if (process.env.TEST_REPORTS) return await testReports(openUser);
+    await testService(openUser);
+    for (const name of ['Esteban', 'Heidy']) {
+      const page = await openUser(name);
+      pages.push(page);
+      await page.goto(urlFor(2026, 12));
+      await expect(page.getByText('Indicadores del mes', {exact:true})).toBeVisible({timeout:15000});
+      await expect(page.getByText('Campos de control', {exact:true})).toHaveCount(0);
+      await expect(page.getByText('Cupones activos hoy (1)')).toBeVisible();
+      await expect(page.getByLabel('Producto a impulsar')).toHaveValue('AV');
+      await expect(page.getByText('12 ud.', {exact:true})).toBeVisible();
+      await expect(page.getByText('2 ud.', {exact:true})).toBeVisible();
+    }
+    const [a,b] = pages;
+    if (process.env.MARKETING_PREVIEW) {
+      await a.getByText('Indicadores del mes', {exact:true}).locator('..').screenshot({path:'/tmp/operational-marketing.png'});
+      await a.getByText(/Plan de marketing para/).locator('..').screenshot({path:'/tmp/operational-plan.png'});
+    }
+    await a.setViewportSize({width:390,height:844});
+    const mobilePanel = a.getByText('Indicadores del mes', {exact:true}).locator('..');
+    await expect.poll(async () => {
+      const box = await mobilePanel.boundingBox();
+      return box.x + box.width;
+    }).toBeLessThanOrEqual(390);
+    await expect.poll(() => mobilePanel.locator('table').evaluate(table => table.scrollWidth <= table.parentElement.clientWidth)).toBe(true);
+    if (process.env.MARKETING_PREVIEW) await mobilePanel.screenshot({path:'/tmp/operational-mobile.png'});
+    await a.setViewportSize({width:1440,height:1000});
+    const target = page => page.getByLabel('Objetivo de ventas (ud.)');
+    const action = page => page.getByLabel(/Qué acción probaremos/);
+    await action(b).fill('Correo a clientes');
+    await target(a).fill('8');
+    await a.getByLabel('Cupón para la campaña').selectOption('one');
+    await save(a);
+    await confirmed(a);
+    await expect(target(b)).toHaveValue('8', {timeout:14000});
+    await expect(action(b)).toHaveValue('Correo a clientes');
+    await save(b);
+    await confirmed(b);
+    await expect(action(a)).toHaveValue('Correo a clientes', {timeout:14000});
+    await target(a).fill('9');
+    await action(b).fill('Correo y redes');
+    collide = true;
+    await Promise.all([save(a), save(b)]);
+    await Promise.all([confirmed(a), confirmed(b)]);
+    assert.equal(fields().marketingTarget, '9');
+    assert.equal(fields().marketingAction, 'Correo y redes');
+    assert.equal(fields().marketingCouponName, 'ENERO · Fidelidad');
+    assert.ok(races > 0);
+    await b.reload();
+    await expect(target(b)).toHaveValue('9');
+    await expect(action(b)).toHaveValue('Correo y redes');
+    fail = true;
+    await action(b).fill('Solo redes');
+    await save(b);
+    await expect(b.getByText(/No se pudo confirmar el guardado/)).toBeVisible({timeout:15000});
+    assert.equal(fields().marketingAction, 'Correo y redes');
+    fail = false;
+    await b.getByRole('button', { name: 'Reintentar guardado' }).click();
+    await confirmed(b);
+    assert.equal(fields().marketingAction, 'Solo redes');
+    await a.goto(urlFor(2027, 1));
+    await expect(a.getByText(/Resultado del plan de diciembre de 2026 · Aviro Vital/)).toBeVisible();
+    await expect(a.getByText(/2 ud. el mes anterior → 9 ud. este mes/)).toBeVisible();
+    await expect(a.getByText(/Objetivo de 9 ud. · Alcanzado/)).toBeVisible();
+    await a.getByLabel(/^Decisión/).selectOption('Repetir');
+    await save(a);
+    await confirmed(a);
+    await b.goto(urlFor(2027, 1));
+    await expect(b.getByLabel(/^Decisión/)).toHaveValue('Repetir');
+    // A pre-versioning record in another section should retain both manual overrides.
+    const salesUrl = urlFor(2026,12).replace('sistemas_analytics','ventas_salidas');
+    await Promise.all(pages.map(page => page.goto(salesUrl)));
+    const note = page => page.getByPlaceholder(/^Notas, explicación/);
+    const sold = page => page.getByLabel(/^Ventas del mes en Lunaris/);
+    const transfers = page => page.getByLabel(/^Traspasos y envíos del mes en Lunaris/);
+    for (const page of pages) await expect(note(page)).toHaveValue('Texto anterior');
+    await sold(a).fill('16');
+    await transfers(b).fill('11');
+    await note(a).fill('');
+    releaseWrite = undefined;
+    collide = true;
+    await Promise.all([save(a), save(b)]);
+    await Promise.all([confirmed(a), confirmed(b)]);
+    await b.reload();
+    await expect(sold(b)).toHaveValue('16');
+    await expect(transfers(b)).toHaveValue('11');
+    await expect(note(b)).toHaveValue('');
+    await expect(b.getByLabel(/^Ventas del mes en Zoho/)).toHaveValue('4');
+    assert.equal(fields().marketingAction, 'Solo redes');
+    assert.deepEqual(issues, []);
+    console.log('PASS: monthly sales, stock, coupons, two users, competing saves, offline retry, reload and January evaluation');
+  } finally { await browser.close(); }
+})().catch(err => { console.error(err); process.exitCode = 1; });
