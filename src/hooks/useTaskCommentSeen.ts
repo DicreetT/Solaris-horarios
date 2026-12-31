@@ -12,7 +12,15 @@ export function useTaskCommentSeen(currentUser: User | null) {
 
     const [seenMap, setSeenMap] = useSharedJsonState<SeenMap>(key, {}, {
         userId: currentUser?.id,
-        initializeIfMissing: !!currentUser?.id,
+        initializeIfMissing: false,
+        optimisticConcurrency: true,
+        mergeStrategy: (remote: SeenMap, local: SeenMap) => {
+            const next = { ...remote };
+            for (const [id, time] of Object.entries(local)) {
+                if (!next[id] || Date.parse(time) > Date.parse(next[id])) next[id] = time;
+            }
+            return next;
+        },
     });
 
     const getSeenAt = useCallback((taskId: number) => seenMap[String(taskId)] || '', [seenMap]);

@@ -165,6 +165,7 @@ async function testStockCutoff(openUser) {
   await cell(6).locator('input').fill('1093');
   const version = records.get(key).updated_at;
   movements.push(movement(7,'2026-12-30',-3));
+  await expect(cell(5)).toContainText('Calculado 1091',{timeout:8500});
   await page.getByRole('button',{name:'Recargar sugeridos'}).click();
   await expect(cell(5)).toContainText('Calculado 1091');
   await expect(cell(5).locator('input')).toHaveValue('1094');
@@ -731,6 +732,66 @@ async function testComparison(openUser) {
   console.log('PASS: lot comparison, separate references, stale and concurrent edits, zero, PDF, retry and mobile');
 }
 
+const tasks = [], notices = [];
+async function testTaskReplies(openUser) {
+  const [owner, member] = await Promise.all(['Thalia','Anabella'].map(openUser));
+  const title = 'Comprobar lote de prueba';
+  const reply = 'Recuento de prueba terminado';
+  await Promise.all([owner,member].map(async page => {
+    page.setDefaultTimeout(11000);
+    await page.goto(origin+'/tasks');
+    await expect(page.getByText('Tareas del equipo',{exact:true})).toBeVisible({timeout:15000});
+  }));
+  await owner.getByRole('button',{name:'Nueva tarea',exact:true}).click();
+  await owner.getByPlaceholder('Ej.: Revisar inventario mensual').fill(title);
+  for (const name of ['Anabella','Thalia']) await owner.locator('form label').filter({hasText:name}).click();
+  await owner.getByRole('button',{name:'Crear tarea',exact:true}).click();
+  await expect.poll(()=>notices.length).toBe(1);
+  const id = name => constants.USERS.find(u=>u.name===name).id;
+  assert.deepEqual(tasks[0].assigned_to,[id('Anabella')]);
+  assert.equal(notices[0].user_id,id('Anabella'));
+  await member.locator('article').filter({hasText:title}).first().getByRole('button',{name:'Abrir',exact:true}).click();
+  await member.getByPlaceholder(/^Responde, aclara/).fill(reply);
+  await member.getByRole('button',{name:'Enviar respuesta'}).click();
+  await expect.poll(()=>notices.length).toBe(2);
+  assert.equal(notices[1].user_id,id('Thalia'));
+  assert.ok(notices[1].message.includes('[#12]') && notices[1].message.includes(reply));
+  await expect(owner.getByText('Respuestas sin leer',{exact:true})).toBeVisible({timeout:11500});
+  await owner.locator('article').filter({hasText:title}).first().getByRole('button',{name:'Abrir',exact:true}).click();
+  await expect(owner.getByText(reply,{exact:true})).toBeVisible();
+  await owner.getByRole('button',{name:'Marcar leído'}).first().click();
+  await expect(owner.getByText('Respuestas sin leer',{exact:true})).toHaveCount(0);
+  assert.deepEqual(issues,[]);
+  console.log('PASS: assignment, first reply to non-assigned creator, unread until confirmed, no reload');
+}
+
+async function testCash(openUser) {
+  const cash = 'facturacion_cash_movements_v1';
+  const rows = [
+    ['INGRESO',200,'NAVE_BUDGET'],['SALIDA',50,'NAVE_BUDGET'],['INGRESO',90,'SALES_CASH'],['SALIDA',20,'OTHER'],
+  ].map(([type,amount,cashBucket],i)=>({id:'m'+i,date:'2026-12-20',concept:'Mov '+i,type,amount,cashBucket}));
+  put(cash,[...rows,{...rows[0],id:'deleted',deletedAt:'2026-12-21'},{...rows[0],id:'before',date:'2026-11-05'}]);
+  const page = await openUser('Anabella');
+  await page.goto(origin+'/facturacion?tab=cash');
+  const box = label => page.getByText(label,{exact:true}).locator('..');
+  await expect(box('Efectivo actual')).toContainText('420,00',{timeout:15000});
+  await expect(page.getByText('Presupuesto nave')).toHaveCount(0);
+  await page.locator('label').filter({hasText:/^Mes/}).locator('select').first().selectOption('2026-12');
+  await expect(box('Ingresos del periodo')).toContainText('290,00');
+  await expect(box('Salidas del periodo')).toContainText('70,00');
+  await expect(box('Saldo del periodo')).toContainText('220,00');
+  await expect(box('Efectivo actual')).toContainText('420,00');
+  await page.getByLabel('Tipo de movimiento de efectivo').selectOption('SALIDA');
+  await page.getByPlaceholder('Concepto',{exact:true}).fill('Gasto de prueba');
+  await page.getByPlaceholder('Importe',{exact:true}).fill('10');
+  await page.getByRole('button',{name:'Guardar',exact:true}).click();
+  await expect.poll(()=>records.get(cash).payload.length).toBe(7);
+  assert.equal(records.get(cash).payload.find(row=>row.id==='m0').cashBucket,'NAVE_BUDGET');
+  await expect(box('Efectivo actual')).toContainText('410,00');
+  assert.deepEqual(issues,[]);
+  console.log('PASS: cash across categories, month filter, deleted entry, new expense and legacy data');
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -749,9 +810,30 @@ async function testComparison(openUser) {
         if (url.hostname !== host) return route.abort();
         const send = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
         if (url.pathname === '/auth/v1/user') return send(user);
+        if (url.pathname === '/rest/v1/todos') {
+          if (request.method()==='POST') {
+            tasks.push({...request.postDataJSON(),id:12});
+            return send(tasks[0]);
+          }
+          if (request.method()==='PATCH') {
+            assert.equal(url.searchParams.get('comments->'+tasks[0].comments.length),'is.null');
+            Object.assign(tasks[0],request.postDataJSON());
+            return send(request.headers().accept?.includes('object+json') ? tasks[0] : [tasks[0]]);
+          }
+          return send(url.searchParams.has('id') ? tasks[0] : tasks);
+        }
+        if (url.pathname === '/rest/v1/notifications') {
+          if (request.method()==='POST') {
+            notices.push({...request.postDataJSON(),id:notices.length+1});
+            return send([]);
+          }
+          return send(notices.filter(n=>'eq.'+n.user_id===url.searchParams.get('user_id') && !url.searchParams.has('message')));
+        }
         if (url.pathname === '/rest/v1/inventory_movements') {
           if (!['GET','HEAD'].includes(request.method())) issues.push('Unexpected movement write: ' + request.method());
-          return send(movements.filter(m => 'eq.'+m.inventory_id === url.searchParams.get('inventory_id')));
+          const rows = movements.filter(m => 'eq.'+m.inventory_id === url.searchParams.get('inventory_id'));
+          if (url.searchParams.get('select')==='id,updated_at') return send(rows.slice(-1));
+          return send(rows);
         }
         if (url.pathname !== '/rest/v1/shared_json_state') return send([]);
         const method = request.method(), body = method === 'GET' ? null : request.postDataJSON();
@@ -786,6 +868,8 @@ async function testComparison(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_TASK_REPLIES) return await testTaskReplies(openUser);
+    if (process.env.TEST_CASH) return await testCash(openUser);
     if (process.env.TEST_STOCK_CUTOFF) return await testStockCutoff(openUser);
     if (process.env.TEST_STOCK_FILTERS) return await testStockFilters(openUser);
     if (process.env.TEST_DAMAGE) return await testAssemblyDamage(openUser);

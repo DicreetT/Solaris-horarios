@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction } from 'react';
+import { useId, useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction } from 'react';
 import { supabase } from '../lib/supabase';
 import { describeConnectionError, isBrowserOffline, isTransientConnectionError, rawErrorText } from '../utils/connectionErrors';
 
@@ -101,6 +101,7 @@ const isMimedicoBillingMovementStoredAsWarehouse = (row: InventoryMovementRow) =
 };
 
 export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte', { repairWarehouses = true } = {}) {
+    const listenerId = useId();
     const cacheKey = `inventory_movements_cache_${inventoryId}_v1`;
     const readCachedMovements = (): InventoryMovementRow[] => {
         if (typeof window === 'undefined') return [];
@@ -397,12 +398,12 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte', { repai
         return false;
     }, [inventoryId, withTimeout]);
 
-    const loadMovements = useCallback(async (silent = false) => {
+    const loadMovements = useCallback(async (silent = false, force = false) => {
         if (loadInFlightRef.current) {
             return loadInFlightRef.current;
         }
         const now = Date.now();
-        if (silent && now - lastLoadStartedAtRef.current < SILENT_RELOAD_MIN_GAP_MS) {
+        if (silent && !force && now - lastLoadStartedAtRef.current < SILENT_RELOAD_MIN_GAP_MS) {
             return;
         }
         lastLoadStartedAtRef.current = now;
@@ -542,13 +543,14 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte', { repai
     }, [loadMovements]);
 
     useEffect(() => {
+        let active = true;
         void loadMovements();
         const refresh = () => {
             void loadMovements(true);
         };
 
         const channel = supabase
-            .channel(`inventory_movements_${inventoryId}`)
+            .channel(`inventory_movements_${inventoryId}_${listenerId}`)
             .on(
                 'postgres_changes',
                 {
@@ -557,20 +559,58 @@ export function useInventoryMovementsDB(inventoryId: 'canet' | 'huarte', { repai
                     table: 'inventory_movements',
                     filter: `inventory_id=eq.${inventoryId}`
                 },
-                applyRemoteMovementChange
+                change => {
+                    applyRemoteMovementChange(change);
+                    if (loadInFlightRef.current) {
+                        // An older paginated read must not undo the received event.
+                        lastMutationAtRef.current = Date.now() + 1;
+                        void loadInFlightRef.current.then(() => { if (active) void loadMovements(true, true); });
+                    }
+                }
             )
             .subscribe();
 
-        // Fallback sync for clients where realtime can be interrupted (sleep, network, background tabs).
+        // A missed dispatch, correction or deletion changes the newest edit
+        // or the row count. Only reload the ledger if that small probe differs.
+        let checking = false;
+        const checkLatest = async () => {
+            if (checking || loadInFlightRef.current || document.visibilityState === 'hidden' || isBrowserOffline()) return;
+            checking = true;
+            try {
+                const { data, count, error } = await withTimeout<{
+                    data: Pick<InventoryMovementRow, 'id' | 'updated_at'>[]; count: number | null; error: unknown;
+                }>(() => supabase.from('inventory_movements')
+                    .select('id,updated_at', { count: 'exact' }).eq('inventory_id', inventoryId)
+                    .order('updated_at', { ascending: false, nullsFirst: false }).order('id', { ascending: false }).limit(1),
+                READ_TIMEOUT_MS, 'checkLatestMovement');
+                if (!active || error) return;
+                const current = movementsRef.current;
+                const newest = data?.[0];
+                if (!lastTrustedServerSnapshotRef.current || (count != null && count !== current.length)
+                    || (newest && !current.some(row => row.id === newest.id && row.updated_at === newest.updated_at))) {
+                    await loadMovements(true, true);
+                }
+            } catch {
+                // Retry on the next tick without discarding the last confirmed rows.
+            } finally {
+                checking = false;
+            }
+        };
+        const probe = window.setInterval(checkLatest, 6000);
         const intervalId = window.setInterval(() => {
             if (document.visibilityState === 'visible') refresh();
         }, FALLBACK_REFRESH_MS);
-
+        document.addEventListener('visibilitychange', checkLatest);
+        window.addEventListener('online', checkLatest);
         return () => {
+            active = false;
+            document.removeEventListener('visibilitychange', checkLatest);
+            window.removeEventListener('online', checkLatest);
+            window.clearInterval(probe);
             window.clearInterval(intervalId);
             void supabase.removeChannel(channel);
         };
-    }, [applyRemoteMovementChange, inventoryId, loadMovements]);
+    }, [applyRemoteMovementChange, inventoryId, listenerId, loadMovements, withTimeout]);
 
     const addMovement = useCallback(async (movement: Omit<InventoryMovementRow, 'id' | 'inventory_id' | 'created_at' | 'updated_at'>) => {
         const payload: Record<string, unknown> = sanitizeMovementPayload({ ...(movement as any), inventory_id: inventoryId });

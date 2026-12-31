@@ -769,6 +769,7 @@ export default function TasksModernPreviewPage() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<Todo | null>(null);
   const [openSections, setOpenSections] = useState({
+    replies: true,
     priority: true,
     assigned: true,
     created: true,
@@ -776,7 +777,7 @@ export default function TasksModernPreviewPage() {
     fullyCompleted: false,
     team: false,
   });
-  const { getSeenAt, markManySeenAt } = useTaskCommentSeen(currentUser);
+  const { getSeenAt } = useTaskCommentSeen(currentUser);
 
   useEffect(() => {
     const handlePreviewRoleChange = () => {
@@ -790,26 +791,6 @@ export default function TasksModernPreviewPage() {
     };
   }, []);
 
-  const getLatestForeignCommentAt = (task: Todo): string | null => {
-    const foreignComments = (task.comments || [])
-      .filter((comment) => comment.user_id !== effectiveTaskUserId)
-      .filter((comment) => !!comment.created_at);
-    if (foreignComments.length === 0) return null;
-    return foreignComments.reduce((latest: string, comment) => (
-      toMillis(comment.created_at) > toMillis(latest) ? comment.created_at : latest
-    ), foreignComments[0].created_at);
-  };
-
-  useEffect(() => {
-    const seed: Record<string, string> = {};
-    todos.forEach((task) => {
-      if (getSeenAt(task.id)) return;
-      const latest = getLatestForeignCommentAt(task);
-      if (latest) seed[String(task.id)] = latest;
-    });
-    markManySeenAt(seed);
-  }, [todos, getSeenAt, markManySeenAt]);
-
   const unreadCommentsByTask = useMemo(() => {
     const map = new Map<number, number>();
     todos.forEach((task) => {
@@ -822,6 +803,8 @@ export default function TasksModernPreviewPage() {
     return map;
   }, [todos, effectiveTaskUserId, getSeenAt]);
 
+  const withNewReplies = todos.filter(task => (task.created_by === effectiveTaskUserId || task.assigned_to.includes(effectiveTaskUserId))
+    && unreadCommentsByTask.get(task.id) > 0);
   const isAdmin = !!currentUser?.isAdmin;
   const isPriorityForMe = (task: Todo) => (
     (task.tags || []).includes(PRIORITY_TAG)
@@ -869,7 +852,7 @@ export default function TasksModernPreviewPage() {
     [todos, effectiveTaskUserId],
   );
   const fullyCompleted = useMemo(
-    () => sortTasks(todos.filter((task) => task.assigned_to.includes(effectiveTaskUserId) && isGloballyDone(task)), effectiveTaskUserId),
+    () => sortTasks(todos.filter((task) => (task.created_by === effectiveTaskUserId || task.assigned_to.includes(effectiveTaskUserId)) && isGloballyDone(task)), effectiveTaskUserId),
     [todos, effectiveTaskUserId],
   );
   const allTeam = useMemo(
@@ -972,6 +955,22 @@ export default function TasksModernPreviewPage() {
           </div>
         </div>
       </section>
+
+      {withNewReplies.length > 0 && (
+        <TaskRail
+          title="Respuestas sin leer"
+          subtitle="Comentarios en tareas que creaste o te asignaron, incluidas las ya terminadas."
+          tasks={withNewReplies}
+          currentUserId={effectiveTaskUserId}
+          unreadCommentsByTask={unreadCommentsByTask}
+          onOpenTask={setSelectedTask}
+          onToggleMine={toggleMyPart}
+          onDeleteTask={deleteTask}
+          tone="emerald"
+          isOpen={openSections.replies}
+          onToggleOpen={() => toggleSection('replies')}
+        />
+      )}
 
       <TaskRail
         title="Prioritarias"

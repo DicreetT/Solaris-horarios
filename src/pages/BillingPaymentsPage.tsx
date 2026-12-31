@@ -96,19 +96,6 @@ type CashMovement = {
   fileDataUrl?: string;
 };
 
-const NAVE_MONTHLY_BUDGET = 150;
-const CASH_BUCKET_LABELS: Record<CashMovementBucket, string> = {
-  NAVE_BUDGET: 'Presupuesto nave',
-  SALES_CASH: 'Efectivo ventas',
-  OTHER: 'Otros',
-};
-
-const CASH_BUCKET_STYLES: Record<CashMovementBucket, string> = {
-  NAVE_BUDGET: 'border-amber-200 bg-amber-100 text-amber-800',
-  SALES_CASH: 'border-sky-200 bg-sky-100 text-sky-800',
-  OTHER: 'border-slate-200 bg-slate-100 text-slate-700',
-};
-
 function uid(prefix = 'id') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -285,13 +272,6 @@ function formatCurrency(value: number) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} €`;
-}
-
-function getCashBucket(value: unknown): CashMovementBucket {
-  const raw = clean(value).toUpperCase();
-  if (raw === 'NAVE_BUDGET' || raw === 'PRESUPUESTO_NAVE') return 'NAVE_BUDGET';
-  if (raw === 'SALES_CASH' || raw === 'VENTAS' || raw === 'EFECTIVO_VENTAS') return 'SALES_CASH';
-  return 'OTHER';
 }
 
 const PROVIDER_ALIASES = [
@@ -613,10 +593,11 @@ export default function BillingPaymentsPage() {
     },
   );
   const cashFormRef = useRef<HTMLElement | null>(null);
-  const [cashMovements, setCashMovements, cashLoading] = useSharedJsonState<CashMovement[]>(
+  const [cashMovements, setCashMovements, cashLoading, cashSync] = useSharedJsonState<CashMovement[]>(
     CASH_MOVEMENTS_KEY,
     [],
     {
+      optimisticConcurrency: true,
       userId: currentUser?.id,
       initializeIfMissing: true,
       pollIntervalMs: 15000,
@@ -653,7 +634,6 @@ export default function BillingPaymentsPage() {
   const [editNotes, setEditNotes] = useState('');
   const [editComments, setEditComments] = useState('');
   const [cashType, setCashType] = useState<CashMovementType>('INGRESO');
-  const [cashBucket, setCashBucket] = useState<CashMovementBucket>('OTHER');
   const [cashDate, setCashDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [cashConcept, setCashConcept] = useState('');
   const [cashAmount, setCashAmount] = useState('');
@@ -757,22 +737,12 @@ export default function BillingPaymentsPage() {
     if (monthFilter === 'all') return visibleCashMovements;
     return visibleCashMovements.filter((item) => monthKeyFromDate(item.date || item.createdAt) === monthFilter);
   }, [visibleCashMovements, monthFilter]);
-  const cashSummaryMovements = useMemo(
-    () => visibleCashMovements.filter((item) => getCashBucket(item.cashBucket) !== 'NAVE_BUDGET'),
-    [visibleCashMovements],
-  );
-  const monthFilteredCashSummaryMovements = useMemo(
-    () => monthFilteredCashMovements.filter((item) => getCashBucket(item.cashBucket) !== 'NAVE_BUDGET'),
-    [monthFilteredCashMovements],
-  );
-
   const filteredCashMovements = useMemo(() => {
     const q = normalizeKey(searchText);
     if (!q) return monthFilteredCashMovements;
     return monthFilteredCashMovements.filter((item) => {
       const amountEs = item.amount.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       const haystack = [item.type, item.concept, item.notes, item.createdByName, item.fileName, amountEs, item.amount.toFixed(2)];
-      haystack.push(CASH_BUCKET_LABELS[getCashBucket(item.cashBucket)]);
       return haystack.some((value) => normalizeKey(value || '').includes(q));
     });
   }, [monthFilteredCashMovements, searchText]);
@@ -785,33 +755,16 @@ export default function BillingPaymentsPage() {
   const paidAmount = filteredRequests
     .filter((r) => r.status === 'PAGADO')
     .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const cashTotal = cashSummaryMovements.reduce(
+  const cashTotal = visibleCashMovements.reduce(
     (sum, item) => sum + (item.type === 'INGRESO' ? Number(item.amount) || 0 : -(Number(item.amount) || 0)),
     0,
   );
-  const cashIncomeMonth = monthFilteredCashSummaryMovements
+  const cashIncomeMonth = monthFilteredCashMovements
     .filter((item) => item.type === 'INGRESO')
     .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const cashOutcomeMonth = monthFilteredCashSummaryMovements
+  const cashOutcomeMonth = monthFilteredCashMovements
     .filter((item) => item.type === 'SALIDA')
     .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const cashBudgetMonthKey = monthFilter === 'all' ? monthKeyFromDate(new Date().toISOString()) : monthFilter;
-  const cashBudgetMovements = visibleCashMovements.filter(
-    (item) => monthKeyFromDate(item.date || item.createdAt) === cashBudgetMonthKey && getCashBucket(item.cashBucket) === 'NAVE_BUDGET',
-  );
-  const cashBudgetRawIncome = cashBudgetMovements
-    .filter((item) => item.type === 'INGRESO')
-    .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const cashBudgetOutcome = cashBudgetMovements
-    .filter((item) => item.type === 'SALIDA')
-    .reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const cashBudgetIncome = Math.min(cashBudgetRawIncome, cashBudgetOutcome);
-  const cashBudgetAvailable = Math.max(
-    0,
-    Math.min(NAVE_MONTHLY_BUDGET, NAVE_MONTHLY_BUDGET - cashBudgetOutcome + cashBudgetIncome),
-  );
-  const cashBudgetReplenish = Math.max(0, cashBudgetOutcome - cashBudgetIncome);
-
   const resetManualForm = () => {
     setManualProvider('');
     setManualInvoice('');
@@ -824,7 +777,6 @@ export default function BillingPaymentsPage() {
 
   const resetCashForm = () => {
     setCashType('INGRESO');
-    setCashBucket('OTHER');
     setCashDate(new Date().toISOString().slice(0, 10));
     setCashConcept('');
     setCashAmount('');
@@ -862,7 +814,6 @@ export default function BillingPaymentsPage() {
   const openEditCashMovement = (item: CashMovement) => {
     setEditingCashMovementId(item.id);
     setCashType(item.type || 'INGRESO');
-    setCashBucket(getCashBucket(item.cashBucket));
     setCashDate(item.date || new Date().toISOString().slice(0, 10));
     setCashConcept(item.concept || '');
     setCashAmount(item.amount ? String(item.amount) : '');
@@ -1124,7 +1075,6 @@ export default function BillingPaymentsPage() {
                 updatedAt: now,
                 lastChangedAt: now,
                 type: cashType,
-                cashBucket,
                 date: cashDate || now.slice(0, 10),
                 concept,
                 amount,
@@ -1146,7 +1096,6 @@ export default function BillingPaymentsPage() {
       createdById: clean(currentUser?.id),
       createdByName: clean(currentUser?.name) || clean(currentUser?.email) || 'Sistema',
       type: cashType,
-      cashBucket,
       date: cashDate || now.slice(0, 10),
       concept,
       amount,
@@ -1813,7 +1762,7 @@ export default function BillingPaymentsPage() {
               <div>
                 <h2 className="text-lg font-black text-emerald-950">Efectivo nave</h2>
                 <p className="mt-1 text-xs font-semibold text-emerald-700">
-                  Registra ingresos y salidas de efectivo físico de la bodega Canet.
+                  El efectivo actual incluye todos los meses. Elige un mes para consultar sus ingresos, salidas y saldo.
                 </p>
               </div>
               <label className="text-xs font-black uppercase tracking-wide text-emerald-700">
@@ -1844,36 +1793,9 @@ export default function BillingPaymentsPage() {
                 <p className="mt-1 text-2xl font-black text-rose-950">{formatCurrency(cashOutcomeMonth)}</p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
-                <p className="text-xs font-black uppercase tracking-wide text-slate-600">Movimientos del periodo</p>
-                <p className="mt-1 text-2xl font-black text-slate-950">{monthFilteredCashSummaryMovements.length}</p>
-                <p className="mt-1 text-xs font-semibold text-slate-500">{cashLoading ? 'Sincronizando...' : 'Sincronizado'}</p>
-              </div>
-            </div>
-            <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
-              <div className="flex flex-col gap-1 md:flex-row md:items-end md:justify-between">
-                <div>
-                  <p className="text-xs font-black uppercase tracking-wide text-amber-700">Presupuesto nave</p>
-                  <h3 className="text-lg font-black text-amber-950">{formatMonthLabel(cashBudgetMonthKey)}</h3>
-                </div>
-                <p className="text-xs font-semibold text-amber-800">Base mensual: {formatCurrency(NAVE_MONTHLY_BUDGET)}</p>
-              </div>
-              <div className="mt-3 grid gap-3 md:grid-cols-4">
-                <div className="rounded-xl border border-amber-200 bg-white px-3 py-2">
-                  <p className="text-[11px] font-black uppercase tracking-wide text-amber-700">Usado del mes</p>
-                  <p className="mt-1 text-xl font-black text-rose-800">{formatCurrency(cashBudgetOutcome)}</p>
-                </div>
-                <div className="rounded-xl border border-amber-200 bg-white px-3 py-2">
-                  <p className="text-[11px] font-black uppercase tracking-wide text-amber-700">Repuesto</p>
-                  <p className="mt-1 text-xl font-black text-sky-800">{formatCurrency(cashBudgetIncome)}</p>
-                </div>
-                <div className="rounded-xl border border-amber-200 bg-white px-3 py-2">
-                  <p className="text-[11px] font-black uppercase tracking-wide text-amber-700">Disponible estimado</p>
-                  <p className="mt-1 text-xl font-black text-emerald-800">{formatCurrency(cashBudgetAvailable)}</p>
-                </div>
-                <div className="rounded-xl border border-amber-200 bg-white px-3 py-2">
-                  <p className="text-[11px] font-black uppercase tracking-wide text-amber-700">A reponer</p>
-                  <p className="mt-1 text-xl font-black text-amber-950">{formatCurrency(cashBudgetReplenish)}</p>
-                </div>
+                <p className="text-xs font-black uppercase tracking-wide text-slate-600">Saldo del periodo</p>
+                <p className="mt-1 text-2xl font-black text-slate-950">{formatCurrency(cashIncomeMonth - cashOutcomeMonth)}</p>
+                <p className="mt-1 text-xs font-semibold text-slate-500">{cashSync.error || cashSync.syncError || (cashLoading || cashSync.status === 'saving' ? 'Sincronizando…' : 'Sincronizado')}</p>
               </div>
             </div>
           </section>
@@ -1900,23 +1822,15 @@ export default function BillingPaymentsPage() {
                 </button>
               )}
             </div>
-            <div className="mt-3 grid gap-3 md:grid-cols-7">
+            <div className="mt-3 grid gap-3 md:grid-cols-6">
               <select
+                aria-label="Tipo de movimiento de efectivo"
                 value={cashType}
                 onChange={(event) => setCashType(event.target.value as CashMovementType)}
                 className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm font-bold text-emerald-900"
               >
                 <option value="INGRESO">Ingreso de efectivo</option>
                 <option value="SALIDA">Salida de efectivo</option>
-              </select>
-              <select
-                value={cashBucket}
-                onChange={(event) => setCashBucket(event.target.value as CashMovementBucket)}
-                className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm font-bold text-emerald-900"
-              >
-                <option value="NAVE_BUDGET">Presupuesto nave</option>
-                <option value="SALES_CASH">Efectivo ventas</option>
-                <option value="OTHER">Otros</option>
               </select>
               <input
                 type="date"
@@ -1938,6 +1852,7 @@ export default function BillingPaymentsPage() {
               />
               <button
                 type="button"
+                disabled={cashLoading || !!cashSync.syncError}
                 onClick={() => void saveCashMovement()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-300 bg-emerald-700 px-3 py-2 text-sm font-black text-white"
               >
@@ -2009,7 +1924,6 @@ export default function BillingPaymentsPage() {
                     <tr className="text-left text-xs font-black uppercase tracking-wide text-emerald-700">
                       <th className="px-2 py-2">Fecha</th>
                       <th className="px-2 py-2">Tipo</th>
-                      <th className="px-2 py-2">Bolsa</th>
                       <th className="px-2 py-2">Concepto</th>
                       <th className="px-2 py-2">Importe</th>
                       <th className="px-2 py-2">Adjunto</th>
@@ -2022,7 +1936,6 @@ export default function BillingPaymentsPage() {
                     {filteredCashMovements.map((item) => {
                       const canEditCash = isAdmin || clean(item.createdById) === clean(currentUser?.id);
                       const positive = item.type === 'INGRESO';
-                      const bucket = getCashBucket(item.cashBucket);
                       return (
                         <tr key={item.id} className="border-t border-emerald-100 align-top">
                           <td className="px-2 py-2 font-semibold text-slate-700">
@@ -2037,11 +1950,6 @@ export default function BillingPaymentsPage() {
                             >
                               {positive ? <ArrowUpCircle size={12} /> : <ArrowDownCircle size={12} />}
                               {item.type}
-                            </span>
-                          </td>
-                          <td className="px-2 py-2">
-                            <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-black ${CASH_BUCKET_STYLES[bucket]}`}>
-                              {CASH_BUCKET_LABELS[bucket]}
                             </span>
                           </td>
                           <td className="px-2 py-2 font-black text-slate-900">

@@ -131,7 +131,8 @@ export function useTodos(currentUser: User | null) {
         if (cached.length > 0) {
             lastNonEmptyTodosRef.current = cached;
             lastNonEmptyAtRef.current = Date.now();
-            queryClient.setQueryData(['todos', currentUser.id, currentUser.isAdmin ? 'admin' : 'member'], cached);
+            queryClient.setQueryData<Todo[]>(['todos', currentUser.id, currentUser.isAdmin ? 'admin' : 'member'],
+                existing => existing ?? cached, { updatedAt: 0 });
         }
     }, [currentUser?.id, currentUser?.isAdmin, queryClient]);
 
@@ -181,27 +182,7 @@ export function useTodos(currentUser: User | null) {
         enabled: !!currentUser,
     });
 
-    // Realtime Subscription for Todos
-    // This allows the sidebar badge (and task list) to update instantly when a new task is assigned.
-    useEffect(() => {
-        if (!currentUser) return;
-
-        const channel = supabase
-            .channel(`todos_realtime_${currentUser.id}`)
-            .on(
-                'postgres_changes',
-                { event: '*', schema: 'public', table: 'todos' },
-                () => {
-                    queryClient.invalidateQueries({ queryKey: ['todos', currentUser.id] });
-                }
-            )
-            .subscribe();
-
-        return () => {
-            supabase.removeChannel(channel);
-        };
-    }, [currentUser, queryClient]);
-
+    // Layout subscribes once for the list, open task and sidebar.
     const createTodoMutation = useMutation({
         mutationFn: async ({ title, description, assignedTo, dueDateKey, attachments, tags }: {
             title: string;
@@ -252,7 +233,7 @@ export function useTodos(currentUser: User | null) {
                 );
                 const failed = results.filter((result) => result.status === 'rejected');
                 if (failed.length > 0) {
-                    console.warn(`No se pudieron crear ${failed.length} notificaciones de tarea.`, failed);
+                    window.alert('Tarea creada. No se pudo enviar el aviso a todas las personas asignadas.');
                 }
             }
 
@@ -336,15 +317,6 @@ export function useTodos(currentUser: User | null) {
 
     const addCommentMutation = useMutation({
         mutationFn: async ({ todoId, text, attachments }: { todoId: number; text: string; attachments: any[] }) => {
-            // 1. Get current comments and assigned users
-            const { data: currentTodo, error: fetchError } = await supabase
-                .from('todos')
-                .select('comments, title, assigned_to')
-                .eq('id', todoId)
-                .single();
-
-            if (fetchError) throw fetchError;
-
             const newComment = {
                 id: crypto.randomUUID(),
                 user_id: currentUser.id,
@@ -353,23 +325,33 @@ export function useTodos(currentUser: User | null) {
                 created_at: new Date().toISOString(),
             };
 
-            const nextComments = [...(currentTodo.comments || []), newComment];
-
-            const { error: updateError } = await supabase
-                .from('todos')
-                .update({ comments: nextComments })
-                .eq('id', todoId);
-
-            if (updateError) throw updateError;
-
-            // Notify assigned users and mentioned users (except the commenter)
-            const assignedIds: string[] = currentTodo.assigned_to || [];
-            const mentionedIds = findMentionedUserIds(text);
-            const recipients = Array.from(new Set([...assignedIds, ...mentionedIds])).filter((userId) => userId && userId !== currentUser.id);
+            // Comments are append-only. Check that the next position is still free
+            // instead of putting the thread (including attachments) in the URL.
+            const append = async () => {
+                for (let attempt = 0; attempt < 4; attempt++) {
+                    const { data: task, error } = await supabase.from('todos')
+                        .select('comments').eq('id', todoId).single();
+                    if (error) throw error;
+                    const comments = task.comments ?? [];
+                    if (!Array.isArray(comments)) throw new Error('No se pudo leer la conversación.');
+                    const result = await supabase.from('todos')
+                        .update({ comments: [...comments, newComment] })
+                        .eq('id', todoId).is('comments->' + comments.length, null)
+                        .select('comments, title, created_by, assigned_to').maybeSingle();
+                    if (result.error) throw result.error;
+                    if (result.data) return result.data;
+                }
+                throw new Error('No se pudo confirmar la respuesta. Vuelve a intentarlo.');
+            };
+            const currentTodo = await append();
+            const nextComments = currentTodo.comments;
+            const recipients = Array.from(new Set<string>([
+                currentTodo.created_by, ...(currentTodo.assigned_to || []), ...findMentionedUserIds(text),
+            ])).filter(id => id && id !== currentUser.id);
             const results = await Promise.allSettled(
                 recipients.map((userId) =>
                     addNotification({
-                        message: `Nuevo comentario en tarea [#${todoId}] "${currentTodo.title}": ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`,
+                        message: `${currentUser.name} respondió en la tarea [#${todoId}] "${currentTodo.title}" · ${text.trim().slice(0, 70) || 'Archivo adjunto'}${text.trim().length > 70 ? '…' : ''}`,
                         type: 'action_required',
                         userId
                     }),
@@ -380,31 +362,20 @@ export function useTodos(currentUser: User | null) {
                 console.warn(`No se pudieron crear ${failed.length} notificaciones de comentario.`, failed);
             }
 
-            return { todoId, nextComments };
+            return { todoId, nextComments, failed: failed.length };
         },
         onSuccess: (result) => {
             updateTodoCaches(queryClient, (current) => current.map((todo) => (
                 todo.id === result.todoId ? { ...todo, comments: result.nextComments } : todo
             )));
             queryClient.invalidateQueries({ queryKey: ['todos'] });
-            emitSuccessFeedback('Comentario guardado con éxito.');
+            if (result.failed) window.alert('Respuesta guardada en la tarea. No se pudo enviar el aviso a todas las personas.');
+            else emitSuccessFeedback('Comentario guardado con éxito.');
         },
     });
 
     const updateTodoMutation = useMutation({
         mutationFn: async ({ id, updates }: { id: number; updates: Partial<Todo> }) => {
-            // Sanitize updates to match DB columns if needed, but TypeScript Partial<Todo> is good.
-            // We need to verify mapped names match DB columns.
-            // DB: title, description, tags, assigned_to
-            // Todo interface matches these keys except case?
-            // DB is snake_case. Interface is snake_case for these properties except mapped ones in useQuery?
-            // Wait, useQuery maps `due_date_key` (snake) to `due_date_key`.
-            // `assigned_to` to `assigned_to`.
-            // `created_by` to `created_by`.
-            // So keys match.
-
-            // Only issue: `assignedTo` vs `assigned_to` in Create logic.
-            // The updates object passed here should use interface keys (which are snake_case).
             const { data, error } = await supabase
                 .from('todos')
                 .update(updates)
@@ -432,9 +403,21 @@ export function useTodos(currentUser: User | null) {
                 if (userId && Array.isArray(data)) writeTodosCache(userId, data);
             });
         },
-        onSuccess: (updatedTodo) => {
+        onSuccess: async (updatedTodo, { updates }, context) => {
             updateTodoCaches(queryClient, (current, userId, isAdminView) => replaceOrInsertTodo(current, updatedTodo, userId, isAdminView));
             queryClient.invalidateQueries({ queryKey: ['todos'] });
+            if (updates.assigned_to) {
+                const before = context?.snapshots.flatMap(([, items]) => items || []).find(item => item.id === updatedTodo.id);
+                const added = [...new Set(updatedTodo.assigned_to)].filter(id => id !== currentUser.id && !before?.assigned_to.includes(id));
+                const results = await Promise.allSettled(added.map(userId => addNotification({
+                    userId, type: 'action_required',
+                    message: `Se te ha asignado una nueva tarea [#${updatedTodo.id}]: "${updatedTodo.title}"`,
+                })));
+                if (results.some(result => result.status === 'rejected')) {
+                    window.alert('Tarea actualizada. No se pudo enviar el aviso a todas las personas asignadas.');
+                    return;
+                }
+            }
             emitSuccessFeedback('Tarea actualizada con éxito.');
         },
     });
