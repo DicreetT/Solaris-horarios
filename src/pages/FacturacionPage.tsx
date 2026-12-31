@@ -1,3 +1,4 @@
+import { useCanetClosingStock } from '../hooks/useCanetClosingStock';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, Send, ClipboardCheck, Truck, Plus, Trash2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -2118,8 +2119,11 @@ export default function FacturacionPage() {
   const pdfBlobCacheRef = useRef<Map<string, string>>(new Map());
   const migratingPdfRefsRef = useRef(false);
 
-  const [canetMovements, , , canetMutations] = useInventoryMovementsDB('canet');
-  const [huarteMovements, , , huarteMutations] = useInventoryMovementsDB('huarte');
+  const [canetMovements, , canetLoading, canetMutations] = useInventoryMovementsDB('canet');
+  const [huarteMovements, , huarteLoading, huarteMutations] = useInventoryMovementsDB('huarte');
+  const closedCanet = useCanetClosingStock(canetMovements, huarteMovements);
+  const canetNotReady = closedCanet.loading || !!closedCanet.error || canetLoading || huarteLoading
+    || !!canetMutations.lastError || !!huarteMutations.lastError;
 
   const productCatalogByInventory = useMemo(() => {
   const build = (rows: GenericRow[]) => {
@@ -2273,11 +2277,17 @@ export default function FacturacionPage() {
       });
     };
 
-    pushInventory('canet', canetMovements);
+    if (!canetNotReady) {
+      if (closedCanet.rows) {
+        for (const row of closedCanet.rows) {
+          map.set(`canet|${row.bodega}|${row.producto.toUpperCase()}|${row.lote.toUpperCase()}`, row.stock);
+        }
+      } else pushInventory('canet', canetMovements);
+    }
     pushInventory('huarte', huarteMovements);
 
     return map;
-  }, [canetMovements, huarteMovements]);
+  }, [canetMovements, huarteMovements, closedCanet.rows, canetNotReady]);
 
   const lotOptionsByWarehouseProduct = useMemo(() => {
     const map = new Map<string, Array<{ lote: string; stock: number }>>();
@@ -3730,6 +3740,10 @@ export default function FacturacionPage() {
       return;
     }
 
+    if (sourceInventory === 'canet' && canetNotReady) {
+      alert('Espera a que se confirme el saldo de Canet antes de despachar.');
+      return;
+    }
     const movementSource = sourceInventory === 'canet' ? canetMovements : huarteMovements;
     const mutation = sourceInventory === 'canet' ? canetMutations.addMovement : huarteMutations.addMovement;
     const dispatchWarehouse = isMimedicoDispatch ? 'CANET' : transferOrigin || clean(order.sourceWarehouse).toUpperCase();

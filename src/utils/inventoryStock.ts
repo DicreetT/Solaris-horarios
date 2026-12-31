@@ -264,6 +264,9 @@ export function calculateInventoryStockByLot<TMovement extends InventoryStockMov
     ? [...(Array.isArray(movements) ? movements : [])].sort((a, b) => {
         const dateDiff = parseMovementTime(a) - parseMovementTime(b);
         if (dateDiff !== 0) return dateDiff;
+        // A later sale on the same day must consume the opening balance first.
+        if (a.source === 'monthly_close_base' && b.source !== a.source) return -1;
+        if (b.source === 'monthly_close_base' && a.source !== b.source) return 1;
         const aId = cleanInventoryValue(a.id);
         const bId = cleanInventoryValue(b.id);
         const aNum = Number(aId);

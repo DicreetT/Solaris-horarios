@@ -1,3 +1,4 @@
+import { useCanetClosingStock } from '../hooks/useCanetClosingStock';
 import { useHiddenCanetLots } from '../hooks/useHiddenCanetLots';
 import { BarChart3, Boxes, Building2, ClipboardList, PackageSearch } from 'lucide-react';
 import { useMemo } from 'react';
@@ -6,7 +7,7 @@ import InventoryConnectionBanner from '../components/inventory/InventoryConnecti
 import { useInventoryMovementsDB } from '../hooks/useInventoryMovementsDB';
 import {
   calculateInventoryStockSnapshot,
-  formatInventoryWarehouseLabel,
+  formatInventoryWarehouseLabel, inventoryWarehouseBelongsToScope,
   type InventoryStockScope,
 } from '../utils/inventoryStock';
 import InventoryPage from './InventoryPage';
@@ -52,17 +53,19 @@ function InventoryHome({ goToScope }: { goToScope: (scope: InventoryScope) => vo
   const [huarteMovements, , huarteLoading, huarteDB] = useInventoryMovementsDB('huarte');
 
   const isHidden = useHiddenCanetLots();
-  const canetMovements = useMemo(() => allCanetMovements.filter(m => !isHidden(m)), [isHidden, allCanetMovements]);
+  const closed = useCanetClosingStock(allCanetMovements, huarteMovements);
+  const canetMovements = useMemo(() => closed.rows?.map(r => ({ ...r, cantidad_signed: r.stock }))
+    ?? allCanetMovements.filter(m => !isHidden(m)), [closed.rows, isHidden, allCanetMovements]);
   const canetSummary = useMemo(() => buildStockSummary(canetMovements as InventoryMovementLike[], 'canet'), [canetMovements]);
   const huarteSummary = useMemo(() => buildStockSummary(huarteMovements as InventoryMovementLike[], 'huarte'), [huarteMovements]);
   const generalSummary = useMemo(
     () => buildStockSummary(
-      [...canetMovements, ...huarteMovements] as InventoryMovementLike[],
+      [...canetMovements, ...(closed.rows ? huarteMovements.filter(m => !inventoryWarehouseBelongsToScope(m.bodega, 'canet')) : huarteMovements)] as InventoryMovementLike[],
       'general',
     ),
-    [canetMovements, huarteMovements],
+    [canetMovements, huarteMovements, closed.rows],
   );
-  const loading = canetLoading || huarteLoading;
+  const loading = canetLoading || huarteLoading || closed.loading || !!closed.error;
 
   const cards = [
     {
@@ -106,7 +109,7 @@ function InventoryHome({ goToScope }: { goToScope: (scope: InventoryScope) => vo
           label="Canet"
           isOnline={canetDB.isOnline}
           isSyncing={canetDB.isSyncing}
-          lastError={canetDB.lastError}
+          lastError={canetDB.lastError || closed.error}
           lastSyncedAt={canetDB.lastSyncedAt}
           onRetry={canetDB.reload}
         />

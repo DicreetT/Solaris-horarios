@@ -49,7 +49,7 @@ import {
   type InventoryMonthlyCloseScope,
   type InventoryMonthlyCloseSnapshot,
 } from '../utils/inventoryMonthlyClose';
-import { normalizeCanetMovements, type Movement } from '../utils/canetStock';
+import { latestCanetClose, canetStockAfterClose, normalizeCanetMovements, type Movement } from '../utils/canetStock';
 import canetSeed from '../data/inventory_seed.json';
 import huarteSeed from '../data/inventory_facturacion_seed.json';
 
@@ -623,6 +623,11 @@ const buildOperationalStockBase = (
   scope: InventoryMonthlyCloseScope,
   cutoff: number,
 ) => {
+  if (scope === 'canet') {
+    const end = new Date(cutoff);
+    const latest = latestCanetClose(monthlyClosures, end);
+    if (latest) return canetStockAfterClose(latest, end, movements);
+  }
   const previousClosures = (Array.isArray(monthlyClosures) ? monthlyClosures : [])
     .filter((snapshot) => snapshot.scope === scope && !snapshot.deletedAt)
     .filter((snapshot) => {

@@ -732,6 +732,73 @@ async function testComparison(openUser) {
   console.log('PASS: lot comparison, separate references, stale and concurrent edits, zero, PDF, retry and mobile');
 }
 
+async function testCanetClose(openUser) {
+  const closeKey='inventory_monthly_closures_v1';
+  const expected=[
+    ['AV','2603A08',1094],['ENT','2603A21',2950],['ENT','2610A22',2120],['ISO','260533',4462],
+    ['KL','260101',951],['RG','2504A04',2453],['SV','2602A36',887],['SV','2606A37',4740],
+  ].map(([producto,lote,stock])=>({producto,lote,stock,bodega:'CANET'}));
+  const other={...expected[0],stock:19,bodega:'MAS BORRAS'};
+  const snapshot=(month,rows)=>({scope:'canet',id:'canet:'+month,monthKey:month,monthLabel:month,closedAt:month+'-28T15:00:00Z',
+    rows,totalStock:rows.reduce((sum,r)=>sum+r.stock,0),productCount:6,lotCount:8,warehouseCount:2});
+  const nov=snapshot('2026-11',[...expected.map(r=>({...r,stock:r.stock+10})),other]);
+  const huarte={...snapshot('2026-11',[{...other,bodega:'HUARTE'}]),scope:'huarte',id:'huarte:2026-11'};
+  const prior=snapshot('2026-12',[...expected,other]);
+  put(closeKey,process.env.EXISTING_CLOSE ? [prior,nov,huarte] : [nov,huarte]);
+  put('inventory_canet_lotes_v1',expected.map(row=>({...row,estado:'ABIERTO'})));
+  const move=(row, id, fecha, units)=>({inventory_id:'canet',id,fecha,producto:row.producto,lote:row.lote,bodega:row.bodega,
+    cantidad:Math.abs(units),cantidad_signed:units,tipo_movimiento:units>0?'entrada_bruto':'venta',afecta_stock:'SI'});
+  movements.splice(0,movements.length,...expected.map((r,i)=>move(r,i+1,'2026-12-31',process.env.EXISTING_CLOSE?-100:-10)),
+    move(expected[0],9,'2027-01-01',-5),move(expected[7],10,'2027-01-01',20));
+  const page=await openUser('Thalia');
+  const dialogs=[];
+  page.on('dialog',async dialog=>{dialogs.push(dialog.message());await dialog.accept()});
+  page.setDefaultTimeout(7500);
+  await page.clock.setFixedTime(new Date('2026-12-31T12:50:00Z'));
+  const load=async()=>{
+    await page.goto(origin+'/inventory?view=canet');
+    await page.getByText('Editar',{exact:true}).first().click();
+  };
+  const rows=page.getByText('Stock por producto por lote y bodega',{exact:true}).locator('xpath=ancestor::section[1]').locator('tbody tr');
+  const canet=async()=>rows.evaluateAll(rs=>rs.map(r=>[...r.cells].map(c=>c.textContent.trim())).filter(c=>c[2]==='CANET')
+    .map(([producto,lote,bodega,n])=>({producto,lote,bodega,stock:Number(n)})));
+  const check=async wanted=>expect.poll(canet,{timeout:8500}).toEqual(wanted);
+  const close=()=>records.get(closeKey).payload.find(s=>s.id==='canet:2026-12');
+  await load();
+  await check(expected);
+  await expect(rows).toHaveCount(9);
+  if (!await page.getByPlaceholder('Escribe bodega...').isVisible()) await page.getByRole('button',{name:'Filtros',exact:true}).click();
+  await page.getByPlaceholder('Escribe bodega...').fill('CANET');
+  await expect(rows).toHaveCount(8);
+  await page.getByRole('button',{name:'Guardar cierre',exact:true}).click();
+  await expect.poll(()=>close()?.closedAt).toContain('2026-12-31');
+  assert.equal(close().totalStock,19676);
+  assert.deepEqual(close().rows.filter(r=>r.bodega==='CANET'),expected);
+  assert.ok(close().rows.some(r=>r.bodega===other.bodega && r.stock===19));
+  assert.deepEqual(records.get(closeKey).payload.find(r=>r.scope==='huarte'),huarte);
+  await check(expected);
+  await load();
+  await check(expected);
+  const frozen=JSON.stringify(close());
+  // Neither a correction to an included sale nor old stock of a missing lot can change the opening.
+  movements[0].cantidad_signed=-800;
+  movements.push(move({...expected[0],lote:'A99'},12,'2026-11-15',12345));
+  await load();
+  await check(expected);
+  await page.locator('select').filter({has:page.locator('option[value="all"]')}).first().selectOption('all');
+  await check(expected);
+  movements.push(move(expected[0],11,'2026-12-31',-2));
+  await check(expected.map((r,i)=>i===0?{...r,stock:1092}:r));
+  await page.clock.setFixedTime(new Date('2027-01-01T10:00:00Z'));
+  await load();
+  await check(expected.map((r,i)=>({...r,stock:i===0?1087:i===7?4760:r.stock})));
+  await page.goto(origin+'/inventory?view=general');
+  await expect(page.getByRole('button',{name:/Canet Stock operativo/})).toContainText('19.689');
+  assert.equal(JSON.stringify(close()),frozen);
+  assert.deepEqual(issues,[]);
+  console.log('PASS: 8 exact Canet balances, other warehouses, frozen snapshot, late dispatch and January',dialogs);
+}
+
 const tasks = [], notices = [];
 async function testTaskReplies(openUser) {
   const [owner, member] = await Promise.all(['Thalia','Anabella'].map(openUser));
@@ -799,7 +866,7 @@ async function testCash(openUser) {
     async function openUser(name) {
       const person = constants.USERS.find(user => user.name === name);
       const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
-      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const exp = process.env.TEST_CANET_CLOSE ? 1900000000 : Math.floor(Date.now() / 1000) + 3600;
       const user = { id: person.id, email: person.email, role: 'authenticated', aud: 'authenticated', app_metadata: { provider: 'email' }, user_metadata: {}, created_at: new Date().toISOString() };
       const token = [{ alg: 'HS256', typ: 'JWT' }, { sub: user.id, exp, role: 'authenticated' }, 'fixture'].map(x => Buffer.from(typeof x === 'string' ? x : JSON.stringify(x)).toString('base64url')).join('.');
       await context.addInitScript(({ key, session }) => localStorage.setItem(key, JSON.stringify(session)), { key: `sb-${host.split('.')[0]}-auth-token`, session: { access_token: token, refresh_token: 'fixture', expires_at: exp, expires_in: 3600, token_type: 'bearer', user } });
@@ -860,7 +927,7 @@ async function testCash(openUser) {
           races++;
           return send([]);
         }
-        if (method === 'POST' && records.has(id)) return send({ code: '23505' }, 409);
+        if (method === 'POST' && records.has(id) && !url.searchParams.has('on_conflict')) return send({ code: '23505' }, 409);
         put(id, body.payload);
         return send([{key:id}]);
       });
@@ -868,6 +935,7 @@ async function testCash(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_CANET_CLOSE) return await testCanetClose(openUser);
     if (process.env.TEST_TASK_REPLIES) return await testTaskReplies(openUser);
     if (process.env.TEST_CASH) return await testCash(openUser);
     if (process.env.TEST_STOCK_CUTOFF) return await testStockCutoff(openUser);

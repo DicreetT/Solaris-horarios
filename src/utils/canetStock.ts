@@ -19,6 +19,7 @@ export type Movement = {
   cantidad: number;
   bodega: string;
   cliente?: string;
+  factura_doc?: string;
   destino?: string;
   notas?: string;
   afecta_stock?: string;
@@ -154,11 +155,46 @@ export function normalizeCanetMovements(
   return [...canetBaseMovements, ...legacyTransferEntries, ...huarteTransferEntries];
 }
 
+// A close is a balance, not another receipt. A movement dated later always
+// counts. On the closing day, only count IDs that were not in the snapshot.
+export function canetCloseEnd(snapshot: InventoryMonthlyCloseSnapshot) {
+  const cutoff = snapshot.canetCutoff;
+  if (cutoff?.day?.startsWith(snapshot.monthKey + '-')) {
+    const day = dateFromAny(cutoff.day);
+    if (day) {
+      day.setHours(23, 59, 59, 999);
+      return day;
+    }
+  }
+  return monthEndDateFromKey(snapshot.monthKey);
+}
+
+// A snapshot replaces the whole Canet inventory, including absent lots
+// (zero). Never look up an older opening balance per lot or add two closes.
+export function latestCanetClose(closures: InventoryMonthlyCloseSnapshot[], end: Date) {
+  let latest: InventoryMonthlyCloseSnapshot | null = null;
+  for (const snapshot of closures || []) {
+    if (snapshot.scope !== 'canet' || snapshot.deletedAt) continue;
+    const date = canetCloseEnd(snapshot);
+    if (!date || date > end) continue;
+    if (!latest || snapshot.monthKey > latest.monthKey ||
+        (snapshot.monthKey === latest.monthKey && snapshot.closedAt > latest.closedAt)) latest = snapshot;
+  }
+  return latest;
+}
+
+export function canetCutoff(day: string, movements: Movement[]) {
+  const time = dateFromAny(day)?.getTime();
+  return { day, includedIds: movements
+    .filter(row => dateFromAny(row.fecha)?.getTime() === time)
+    .map(row => row.id) };
+}
+
 export const monthlyCloseRowsAsBaseMovements = (snapshot: InventoryMonthlyCloseSnapshot | null | undefined) => {
   if (!snapshot) return [] as Movement[];
   return snapshot.rows.map((row, index) => ({
     id: `monthly-close-${snapshot.id}-${index}` as any,
-    fecha: monthEndInputValue(snapshot.monthKey),
+    fecha: snapshot.canetCutoff?.day || monthEndInputValue(snapshot.monthKey),
     tipo_movimiento: 'cierre_base',
     producto: clean(row.producto),
     lote: clean(row.lote),
@@ -179,13 +215,15 @@ export const monthlyCloseRowsAsBaseMovements = (snapshot: InventoryMonthlyCloseS
 export const canetStockAfterClose = (snapshot: InventoryMonthlyCloseSnapshot | null | undefined, end: Date | null | undefined, normalizedMovements: Movement[]) => {
   if (!end) return null;
   if (!snapshot) return null;
-  const baselineEnd = monthEndDateFromKey(snapshot.monthKey);
-  if (!baselineEnd) return null;
+  const baselineEnd = canetCloseEnd(snapshot);
+  if (!baselineEnd || end < baselineEnd) return null;
+  const included = new Set(snapshot.canetCutoff?.includedIds);
+  const cutoffDay = dateFromAny(snapshot.canetCutoff?.day)?.getTime();
   const movementsAfterBaseline = normalizedMovements.filter((movement) => {
     if (clean(movement.afecta_stock).toUpperCase() !== 'SI') return false;
     const movementDate = dateFromAny(clean(movement.fecha));
-    if (!movementDate) return false;
-    return movementDate.getTime() > baselineEnd.getTime() && movementDate.getTime() <= end.getTime();
+    if (!movementDate || movementDate > end) return false;
+    return movementDate > baselineEnd || (movementDate.getTime() === cutoffDay && !included.has(movement.id));
   });
   return [...monthlyCloseRowsAsBaseMovements(snapshot), ...movementsAfterBaseline];
 };

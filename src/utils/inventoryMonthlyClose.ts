@@ -18,6 +18,8 @@ export type InventoryMonthlyCloseSnapshot = {
   monthLabel: string;
   closedAt: string;
   closedBy: string;
+  // Only for new Canet snapshots. Legacy closes cover the entire calendar month.
+  canetCutoff?: { day: string; includedIds: number[] };
   rows: InventoryMonthlyCloseRow[];
   rowCount?: number;
   snapshotHash?: string;

@@ -1,7 +1,7 @@
 import { useDeliveryReceipts } from '../hooks/useDeliveryReceipts';
 import { movementDeliveryLookup } from '../utils/inventoryDeliveries';
 import {
-  normalizeCanetMovements, canetStockRows, canetStockAfterClose, monthlyCloseRowsAsBaseMovements, stockControlByLot,
+  normalizeCanetMovements, canetStockRows, canetStockAfterClose, canetCutoff, latestCanetClose, stockControlByLot,
   isInvalidLegacyLot, dateFromAny, monthEndDateFromKey, normalizeLotToken, normalizeLotCompareToken,
   STORAGE_HUARTE_VISUAL_STOCK_BY_LOT, type HuarteStockCache, type Movement,
 } from '../utils/canetStock';
@@ -31,9 +31,7 @@ import {
 } from '../utils/inventoryStock';
 import {
   buildInventoryMonthlyCloseSnapshot,
-  getInventoryMonthlyCloseDrift,
   getInventoryMonthlyCloseSnapshot,
-  getPreviousMonthKey,
   INVENTORY_MONTHLY_CLOSURES_KEY,
   mergeInventoryMonthlyCloseSnapshots,
   monthlyCloseRowsForExport,
@@ -45,7 +43,9 @@ import { openTableXlsx } from '../utils/tableExport';
 import { describeConnectionError } from '../utils/connectionErrors';
 import { emitSuccessFeedback } from '../utils/uiFeedback';
 import { useDensityMode } from '../hooks/useDensityMode';
-import { saveSharedJsonStateNow, useSharedJsonState } from '../hooks/useSharedJsonState';
+import { useSharedJsonState } from '../hooks/useSharedJsonState';
+import { persistSharedJsonWithCas } from '../utils/sharedJsonConcurrency';
+import { supabase } from '../lib/supabase';
 import { useInventoryMovementsDB } from '../hooks/useInventoryMovementsDB';
 import huarteSeed from '../data/inventory_facturacion_seed.json';
 
@@ -1082,10 +1082,12 @@ function InventoryPage() {
     [],
     { userId: actorId },
   );
-  const [monthlyClosures, setMonthlyClosures] = useSharedJsonState<InventoryMonthlyCloseSnapshot[]>(
+  const [savingClose, setSavingClose] = useState(false);
+  const [monthlyClosures, setMonthlyClosures, loadingClosures, closureSync] = useSharedJsonState<InventoryMonthlyCloseSnapshot[]>(
     INVENTORY_MONTHLY_CLOSURES_KEY,
     [],
-    { userId: actorId, mergeBeforePersist: true, protectFromEmptyOverwrite: true, mergeStrategy: mergeInventoryMonthlyCloseSnapshots },
+    { userId: actorId, initializeIfMissing: false, preferRemoteSnapshot: true,
+      mergeBeforePersist: true, protectFromEmptyOverwrite: true, mergeStrategy: mergeInventoryMonthlyCloseSnapshots },
   );
 
   const [
@@ -1194,7 +1196,7 @@ function InventoryPage() {
     () => clientes.filter((c) => !clean((c as any).deletedAt) && !clean((c as any).deleted_at)),
     [clientes],
   );
-  const [tipos, setTipos] = useSharedJsonState<GenericRow[]>(
+  const [tipos, setTipos, loadingTypes, typesSync] = useSharedJsonState<GenericRow[]>(
     'inventory_canet_tipos_v1',
     seed.tipos_movimiento as GenericRow[],
     { userId: actorId },
@@ -1706,7 +1708,7 @@ function InventoryPage() {
   // by explicit paired movements, not by live mirrored rows.
 
   const validDates = useMemo(() => normalizedMovements.map((m) => dateFromAny(clean(m.fecha))).filter(Boolean) as Date[], [normalizedMovements]);
-  const currentMonth = useMemo(() => getCurrentMonthKey(), []);
+  const currentMonth = getCurrentMonthKey();
 
   const monthOptions = useMemo(() => {
     if (isRestrictedUser) return [currentMonth];
@@ -1753,7 +1755,11 @@ function InventoryPage() {
     return { start, end, label: describeDatePeriod(dateFilterMode, start, end, monthFilter, yearFilter), fileKey: dateFilterMode === 'day' ? dateFilterStart : `${dateFilterStart}_${dateFilterEnd}` };
   }, [dateFilterEnd, dateFilterMode, dateFilterStart, monthFilter, yearFilter]);
 
-  const periodEnd = selectedDatePeriod.end;
+  const todayKey = dateInputValue();
+  const periodEnd = useMemo(() => {
+    const todayEnd = dateEndFromInput(todayKey);
+    return !selectedDatePeriod.end || selectedDatePeriod.end > todayEnd ? todayEnd : selectedDatePeriod.end;
+  }, [todayKey, selectedDatePeriod.end]);
   const periodHasDateFilter = dateFilterMode !== 'all';
   const closeMonthKey = dateFilterMode === 'month' ? monthFilter : '';
   const periodFileKey = selectedDatePeriod.fileKey;
@@ -1770,41 +1776,7 @@ function InventoryPage() {
     () => closeMonthKey ? getInventoryMonthlyCloseSnapshot(monthlyClosures, 'canet', closeMonthKey) : null,
     [monthlyClosures, closeMonthKey],
   );
-  const previousMonthlyClose = useMemo(
-    () => closeMonthKey ? getInventoryMonthlyCloseSnapshot(monthlyClosures, 'canet', getPreviousMonthKey(closeMonthKey)) : null,
-    [monthlyClosures, closeMonthKey],
-  );
-  const getLatestCanetCloseAtOrBefore = useCallback((end: Date | null | undefined) => {
-    if (!end) return null;
-    let latest: InventoryMonthlyCloseSnapshot | null = null;
-    for (const snapshot of canetMonthlyClosures) {
-      const closeEnd = monthEndDateFromKey(snapshot.monthKey);
-      if (!closeEnd || closeEnd.getTime() > end.getTime()) continue;
-      latest = snapshot;
-    }
-    return latest;
-  }, [canetMonthlyClosures]);
-  const getLatestCanetCloseBeforeMonth = useCallback((monthKey: string) => {
-    let latest: InventoryMonthlyCloseSnapshot | null = null;
-    for (const snapshot of canetMonthlyClosures) {
-      if (clean(snapshot.monthKey) >= clean(monthKey)) continue;
-      latest = snapshot;
-    }
-    return latest;
-  }, [canetMonthlyClosures]);
-  const buildStockBaseFromSnapshot = useCallback(
-    (snapshot: InventoryMonthlyCloseSnapshot | null | undefined, end: Date | null | undefined) =>
-      canetStockAfterClose(snapshot, end, normalizedMovements),
-    [normalizedMovements],
-  );
-  const buildStockBaseFromMonthlyClose = useCallback((end: Date | null | undefined, options: { forceFrozenMonth?: boolean } = {}) => {
-    if (!end) return null;
-    const selectedClosedMonth = options.forceFrozenMonth && closeMonthKey
-      ? getInventoryMonthlyCloseSnapshot(monthlyClosures, 'canet', closeMonthKey)
-      : null;
-    if (selectedClosedMonth) return monthlyCloseRowsAsBaseMovements(selectedClosedMonth);
-    return buildStockBaseFromSnapshot(getLatestCanetCloseAtOrBefore(end), end);
-  }, [buildStockBaseFromSnapshot, closeMonthKey, getLatestCanetCloseAtOrBefore, monthlyCloseRowsAsBaseMovements, monthlyClosures]);
+  const opening = useMemo(() => latestCanetClose(canetMonthlyClosures, periodEnd), [canetMonthlyClosures, periodEnd]);
 
   const movementMatchesFilters = (m: Movement, monthExact: boolean) => {
     if (hiddenLotKeySet.has(lotKeyOf(m.producto, m.lote))) return false;
@@ -1836,72 +1808,33 @@ function InventoryPage() {
     return true;
   };
 
+  // The dashboard and the close share the very same rows. Only the display
+  // is filtered by product, lot or warehouse, never the monthly snapshot.
+  const balanceRows = useCallback((base: Movement[]) => canetStockRows(base, '', (product, lot) =>
+    hiddenLotKeySet.has(lotKeyOf(product, lot)) || isForcedAgotadoLot(product, lot)), [hiddenLotKeySet]);
   const stockBase = useMemo(() => {
-    const closedBase = buildStockBaseFromMonthlyClose(periodEnd, {
-      forceFrozenMonth: dateFilterMode === 'month' && !!currentMonthlyClose,
+    const source = canetStockAfterClose(opening, periodEnd, normalizedMovements) ?? normalizedMovements;
+    return source.filter(m => {
+      if (clean(m.afecta_stock).toUpperCase() !== 'SI' || hiddenLotKeySet.has(lotKeyOf(m.producto, m.lote))) return false;
+      const date = dateFromAny(clean(m.fecha));
+      return !periodEnd || !date || date <= periodEnd;
     });
-    const source = closedBase || normalizedMovements;
-    return source.filter((m) => {
-      if (clean(m.afecta_stock).toUpperCase() !== 'SI') return false;
-      if (!movementMatchesFilters(m, false)) return false;
-      if (!periodEnd) return true;
-      const d = dateFromAny(clean(m.fecha));
-      // Rows without ISO date act as opening/base balances and should be included in stock.
-      if (!d) return true;
-      return d <= periodEnd;
-    });
-  }, [buildStockBaseFromMonthlyClose, currentMonthlyClose, dateFilterMode, hiddenLotKeySet, normalizedMovements, productFilters, lotFilter, warehouseFilter, typeFilter, clientFilter, periodEnd, quickSearch]);
-
-  const stockBaseVisible = useMemo(
-    () =>
-      stockBase.filter((m) => {
-        const key = lotKeyOf(m.producto, m.lote);
-        return !hiddenLotKeySet.has(key);
-      }),
-    [hiddenLotKeySet, stockBase],
-  );
+  }, [opening, periodEnd, normalizedMovements, hiddenLotKeySet]);
+  const stockBaseVisible = useMemo(() => stockBase.filter(m => movementMatchesFilters(m, false)),
+    [stockBase, productFilters, lotFilter, warehouseFilter, typeFilter, clientFilter, quickSearch]);
 
   const monthMovements = useMemo(() => normalizedMovements.filter((m) => movementMatchesFilters(m, true)), [hiddenLotKeySet, normalizedMovements, selectedDatePeriod, periodHasDateFilter, productFilters, lotFilter, warehouseFilter, typeFilter, clientFilter, quickSearch]);
 
+  const allStockRows = useMemo(() => balanceRows(stockBase), [balanceRows, stockBase]);
+  const hasMovementFilter = !!(typeFilter || clientFilter || quickSearch);
   const stockByPLB = useMemo(() => {
-    const selectedWarehouse = warehouseFilter ? normalizeWarehouseAlias(warehouseFilter).toUpperCase() : '';
-    return canetStockRows(stockBaseVisible, selectedWarehouse, (producto, lote) =>
-      hiddenLotKeySet.has(lotKeyOf(producto, lote)) || isForcedAgotadoLot(producto, lote));
-  }, [hiddenLotKeySet, stockBaseVisible, warehouseFilter]);
-
-  const monthlyCloseRows = useMemo(() => {
-    if (!closeMonthKey) return [];
-    const closeEnd = monthEndDateFromKey(closeMonthKey);
-    if (!closeEnd) return [];
-    const previousCloseBase = buildStockBaseFromSnapshot(getLatestCanetCloseBeforeMonth(closeMonthKey), closeEnd);
-    const baseRows = previousCloseBase || null;
-    const source = baseRows || normalizedMovements;
-    const rows = source.filter((movement) => {
-      if (clean(movement.afecta_stock).toUpperCase() !== 'SI') return false;
-      const movementDate = dateFromAny(clean(movement.fecha));
-      if (movementDate && movementDate > closeEnd) return false;
-      const lotKey = lotKeyOf(movement.producto, movement.lote);
-      return !hiddenLotKeySet.has(lotKey);
-    });
-    return calculateInventoryStockSnapshot(rows, {
-      scope: 'canet',
-      normalizeProduct: (value) => clean(value),
-      normalizeLot: (value) => clean(value),
-      normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
-      includeMovement: (movement) => !isHuarteMirrorWarehouse(normalizeWarehouseAlias(movement.bodega)),
-      floorNegativeRunningBalance: true,
-      rowTransform: (row) => {
-      const safeStock = Math.max(0, toNum(row.stock));
-      if (isForcedAgotadoLot(row.producto, row.lote)) return { ...row, stock: 0 };
-      return { ...row, stock: safeStock };
-      },
-      rowFilter: (row) => toNum(row.stock) > 0,
-    }).rows;
-  }, [buildStockBaseFromSnapshot, closeMonthKey, getLatestCanetCloseBeforeMonth, hiddenLotKeySet, normalizedMovements]);
-  const currentMonthlyCloseDrift = useMemo(
-    () => getInventoryMonthlyCloseDrift(currentMonthlyClose, monthlyCloseRows),
-    [currentMonthlyClose, monthlyCloseRows],
-  );
+    if (hasMovementFilter) return balanceRows(stockBaseVisible);
+    return allStockRows.filter(row => (
+      (!productFilters.length || productFilters.includes(clean(row.producto).toUpperCase()))
+      && (!lotFilter || normalizeLotCompareToken(row.lote) === normalizeLotCompareToken(lotFilter))
+      && (!warehouseFilter || normalizeWarehouseAlias(row.bodega) === normalizeWarehouseAlias(warehouseFilter))
+    ));
+  }, [hasMovementFilter, balanceRows, stockBaseVisible, allStockRows, productFilters, lotFilter, warehouseFilter]);
 
   const stockTotalCanet = useMemo(
     () =>
@@ -2334,49 +2267,10 @@ function InventoryPage() {
     const addFinding = (finding: InventoryAuditFinding) => findings.push(finding);
     const closedByMonth = new Map(
       (monthlyClosures || [])
-        .filter((snapshot) => snapshot.scope === 'canet')
+        .filter((snapshot) => snapshot.scope === 'canet' && !snapshot.deletedAt)
         .map((snapshot) => [snapshot.monthKey, snapshot]),
     );
     const actualMovements = [...movimientos, ...(huarteMovimientosShared as Movement[])];
-
-    for (const snapshot of closedByMonth.values()) {
-      const closeEnd = monthEndDateFromKey(snapshot.monthKey);
-      if (!closeEnd) continue;
-      const recalculationBase = buildStockBaseFromSnapshot(getLatestCanetCloseBeforeMonth(snapshot.monthKey), closeEnd);
-      const source = recalculationBase || normalizedMovements;
-      const rows = source.filter((movement) => {
-        if (clean(movement.afecta_stock).toUpperCase() !== 'SI') return false;
-        const movementDate = dateFromAny(clean(movement.fecha));
-        if (movementDate && movementDate > closeEnd) return false;
-        return !hiddenLotKeySet.has(lotKeyOf(movement.producto, movement.lote));
-      });
-      const currentRows = calculateInventoryStockSnapshot(rows, {
-        scope: 'canet',
-        normalizeProduct: (value) => clean(value),
-        normalizeLot: (value) => clean(value),
-        normalizeWarehouse: (value) => normalizeWarehouseAlias(value),
-        includeMovement: (movement) => !isHuarteMirrorWarehouse(normalizeWarehouseAlias(movement.bodega)),
-        floorNegativeRunningBalance: true,
-        rowTransform: (row) => {
-          const safeStock = Math.max(0, toNum(row.stock));
-          if (isForcedAgotadoLot(row.producto, row.lote)) return { ...row, stock: 0 };
-          return { ...row, stock: safeStock };
-        },
-        rowFilter: (row) => toNum(row.stock) > 0,
-      }).rows;
-      const drift = getInventoryMonthlyCloseDrift(snapshot, currentRows);
-      if (drift.changed) {
-        addFinding({
-          severity: 'crítico',
-          category: 'Cierre cambió',
-          period: snapshot.monthLabel || monthLabel(snapshot.monthKey),
-          product: '-',
-          lot: '-',
-          warehouse: '-',
-          detail: `La vista recalculada ya no coincide con el cierre congelado: Δ stock ${drift.stockDelta.toLocaleString('es-ES')} · Δ filas ${drift.rowDelta.toLocaleString('es-ES')}.`,
-        });
-      }
-    }
 
     for (const movement of normalizedMovements) {
       const movementDate = dateFromAny(clean(movement.fecha));
@@ -2426,7 +2320,9 @@ function InventoryPage() {
       });
     }
 
-    const allStockRows = calculateInventoryStockSnapshot(normalizedMovements.filter((movement) => clean(movement.afecta_stock).toUpperCase() === 'SI'), {
+    const now = dateEndFromInput(todayKey);
+    const actualBase = canetStockAfterClose(latestCanetClose(monthlyClosures, now), now, normalizedMovements) ?? normalizedMovements;
+    const allStockRows = calculateInventoryStockSnapshot(actualBase.filter((movement) => clean(movement.afecta_stock).toUpperCase() === 'SI'), {
       scope: 'canet',
       normalizeProduct: (value) => clean(value),
       normalizeLot: (value) => clean(value),
@@ -2485,12 +2381,10 @@ function InventoryPage() {
       .sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || a.category.localeCompare(b.category))
       .slice(0, 250);
   }, [
-    buildStockBaseFromSnapshot,
     canonicalKnownCanetLotRows,
-    getLatestCanetCloseBeforeMonth,
     hiddenLotKeySet,
     huarteMovimientosShared,
-    monthlyClosures,
+    todayKey, monthlyClosures,
     movimientos,
     normalizedMovements,
   ]);
@@ -3424,7 +3318,8 @@ function InventoryPage() {
       return qty * sign;
     };
 
-    const canetMovs = movimientos;
+    const now = dateEndFromInput(todayKey);
+    const canetMovs = canetStockAfterClose(latestCanetClose(monthlyClosures, now), now, normalizedMovements) ?? movimientos;
     const huarteMovs = huarteMovimientosShared;
 
     // Evita duplicados cuando el mismo movimiento existe en ambos módulos.
@@ -3620,9 +3515,14 @@ function InventoryPage() {
       globalStockByProductLot,
       globalStockByProductLotBodega,
     };
-  }, [effectiveLotVialesByKey, productos, visibleLotes, lotAssemblyFinalizations, productionByLot, assemblyBoxesByProductLotToken, movimientos, huarteMovimientosShared, hiddenLotKeySet]);
+  }, [effectiveLotVialesByKey, productos, visibleLotes, lotAssemblyFinalizations, productionByLot, assemblyBoxesByProductLotToken, movimientos, huarteMovimientosShared, hiddenLotKeySet, todayKey, monthlyClosures, normalizedMovements]);
 
+  const publishCurrentBalance = !loadingClosures && !closureSync.syncError && !movimientosLoading && !huarteMovimientosLoading
+    && !canetDB.lastError && !huarteDB.lastError && !loadingLotes && !loadingArchivedLotEntries && !loadingDeletedLotKeys
+    && !loadingTypes && !typesSync.syncError && closeMonthKey === currentMonth
+    && !productFilters.length && !lotFilter && !warehouseFilter && !hasMovementFilter;
   useEffect(() => {
+    if (!publishCurrentBalance) return;
     // Prevent write saturation: only admins publish shared dashboard snapshots.
     if (!actorIsAdmin || loadingDossier || loadingDamage || dossierRead.syncError || damageRead.syncError) return;
     const payload = {
@@ -3747,7 +3647,7 @@ function InventoryPage() {
     setInventoryAlertsShared,
     setInventoryStockControlSnapshotShared,
     stockControlTables,
-    actorIsAdmin, loadingDossier, loadingDamage, dossierRead.syncError, damageRead.syncError,
+    publishCurrentBalance, actorIsAdmin, loadingDossier, loadingDamage, dossierRead.syncError, damageRead.syncError,
   ]);
 
   const inferredMissingCanetLots = useMemo(() => {
@@ -3816,10 +3716,11 @@ function InventoryPage() {
   ]);
 
   // A stock consultation must not publish repairs from the initial seed while the catalog loads.
-  const canRepairLots = tab !== 'control_stock' && !loadingLotes && !loadingDossier && !loadingDeletedLotKeys
+  const inventorySourcesReady = !loadingLotes && !loadingDossier && !loadingDeletedLotKeys
     && !loadingArchivedLotEntries && !loadingLotAssemblyFinalizations && !movimientosLoading && !huarteMovimientosLoading
     && !canetDB.lastError && !huarteDB.lastError && ![readLotes, dossierRead, readDeletedLotKeys,
       readArchivedLotEntries, readLotAssemblyFinalizations].some(read => read.syncError);
+  const canRepairLots = tab !== 'control_stock' && inventorySourcesReady;
 
   useEffect(() => {
     if (!canRepairLots) return;
@@ -5557,46 +5458,49 @@ function InventoryPage() {
     emitSuccessFeedback('Excel gerencial generado con éxito.');
   };
   const saveMonthlyClose = async () => {
-    if (!closeMonthKey) {
-      alert('Selecciona el modo Mes para guardar el cierre mensual.');
-      return;
-    }
-    if (!isEditModeActive) {
-      alert('Para guardar un cierre debes entrar en modo edición.');
-      return;
-    }
-    if (currentMonthlyClose && !window.confirm(`Ya existe un cierre de ${monthLabel(closeMonthKey)}. ¿Deseas reemplazarlo?`)) {
-      return;
-    }
+    if (monthlyCloseSaveDisabledReason || !periodEnd) return;
     const snapshot = buildInventoryMonthlyCloseSnapshot({
       scope: 'canet',
       monthKey: closeMonthKey,
       monthLabel: monthLabel(closeMonthKey),
       closedBy: actorName,
-      rows: monthlyCloseRows,
+      rows: allStockRows,
     });
-    if (!snapshot.rows.length) {
-      alert('No hay filas de stock para congelar en este cierre. Revisa el mes seleccionado y vuelve a intentarlo.');
+    if (closeMonthKey === todayKey.slice(0, 7)) snapshot.canetCutoff = canetCutoff(todayKey, normalizedMovements);
+    if ((!snapshot.rows.length && !stockBase.length) || snapshot.rows.length !== allStockRows.length) {
+      alert('No hay un saldo completo para guardar. Revisa las existencias del mes.');
       return;
     }
-    const nextMonthlyClosures = upsertInventoryMonthlyCloseSnapshot(monthlyClosures, snapshot);
-    let storedMonthlyClosures: InventoryMonthlyCloseSnapshot[];
+    const summary = snapshot.rowCount + ' filas de ' + snapshot.warehouseCount + ' bodegas · ' +
+      snapshot.totalStock.toLocaleString('es-ES') + ' unidades';
+    const prompt = currentMonthlyClose ? '¿Reemplazar el cierre de ' : '¿Guardar el cierre de ';
+    if (!window.confirm(prompt + snapshot.monthLabel + '?\n\n' + summary +
+      '\nSe guardarán todas las bodegas del inventario de Canet, incluso las ocultas por filtros.' +
+      '\nEstas cantidades serán el saldo inicial. Solo lo modificarán movimientos posteriores.' +
+      (snapshot.rows.length ? '' : '\nAtención, todas las bodegas quedarán a cero.'))) return;
+    setSavingClose(true);
     try {
-      storedMonthlyClosures = await saveSharedJsonStateNow(INVENTORY_MONTHLY_CLOSURES_KEY, nextMonthlyClosures, {
-        userId: actorId,
-        mergeBeforePersist: true,
-        protectFromEmptyOverwrite: true,
-        mergeStrategy: mergeInventoryMonthlyCloseSnapshots,
-      });
+      // Only replace the selected month. A simultaneous close in another
+      // warehouse must survive and a newer close of this month needs review.
+      await persistSharedJsonWithCas<InventoryMonthlyCloseSnapshot[]>(supabase, INVENTORY_MONTHLY_CLOSURES_KEY,
+        [snapshot], remote => {
+          const version = (rows: InventoryMonthlyCloseSnapshot[]) => rows.filter(row =>
+            row.scope === 'canet' && row.monthKey <= closeMonthKey
+          ).map(row => [row.id, row.closedAt, row.deletedAt, row.snapshotHash].join('|')).sort().join(';');
+          if (version(remote) !== version(monthlyClosures)) throw new Error('El cierre de referencia ha cambiado.');
+          return upsertInventoryMonthlyCloseSnapshot(remote, snapshot);
+        }, actorId);
     } catch (error) {
       console.error('[inventory] monthly close save failed', error);
-      alert('No se pudo guardar el cierre de mes en la base de datos. Revisa la conexión e inténtalo de nuevo.');
+      alert('No se pudo confirmar el cierre. Revisa el último saldo y la conexión antes de intentarlo de nuevo.');
       return;
+    } finally {
+      closureSync.refresh();
+      setSavingClose(false);
     }
-    setMonthlyClosures(storedMonthlyClosures);
     await notifyAnabela(`${actorName} guardó el cierre mensual de Inventario Canet (${monthLabel(closeMonthKey)}).`);
-    appendAudit('Cierre mensual', `Canet (${closeMonthKey})`);
-    emitSuccessFeedback(`Cierre de ${monthLabel(closeMonthKey)} congelado y guardado.`);
+    appendAudit('Cierre mensual', `Canet (${closeMonthKey}) · ${summary}`);
+    emitSuccessFeedback(`Cierre de ${monthLabel(closeMonthKey)} guardado · ${summary}`);
   };
   const downloadMonthlyCloseExcel = () => {
     if (!currentMonthlyClose) {
@@ -5650,6 +5554,7 @@ function InventoryPage() {
       id: `${snapshot.scope}:${nextMonthKey}`,
       monthKey: nextMonthKey,
       monthLabel: nextLabel,
+      canetCutoff: undefined,
       deletedAt: undefined,
       deletedBy: undefined,
     };
@@ -5716,12 +5621,17 @@ function InventoryPage() {
   const effectiveAccessMode: InventoryAccessMode = isStandaloneControlStock || !showAccessSelector ? 'consult' : accessMode;
   const accessReady = effectiveAccessMode !== 'unset';
   const isEditModeActive = effectiveAccessMode === 'edit' && canEditNow;
+  const closeNotReady = loadingClosures || loadingTypes || !inventorySourcesReady || closureSync.syncError || typesSync.syncError
+    || canetDB.isSyncing || huarteDB.isSyncing || closureSync.status === 'saving';
   const monthlyCloseSaveDisabledReason = !closeMonthKey
     ? 'Selecciona el modo Mes para cerrar.'
     : !accessReady
       ? 'Elige consultar o editar para activar el panel.'
       : !isEditModeActive
         ? 'Entra en modo edición para guardar el cierre.'
+        : savingClose ? 'Guardando el cierre…'
+        : closeNotReady ? 'Espera a que se confirmen los datos de las bodegas.'
+        : hasMovementFilter ? 'Quita los filtros de movimiento, cliente o búsqueda para ver el saldo completo.'
         : '';
   const activeMainFiltersCount = [productFilters.length > 0, lotFilter, warehouseFilter, typeFilter, clientFilter, quickSearch].filter(Boolean).length;
   const compactInventoryTiles: Array<{ key: 'stock' | 'moves' | 'clients' | 'adjust' | 'outputs'; label: string; Icon: any }> = [
@@ -5880,13 +5790,13 @@ function InventoryPage() {
                 ) : (
                   <span>Sin cierre guardado</span>
                 )}
-              {currentMonthlyCloseDrift?.changed && (
-                <span className="font-semibold text-amber-700">
-                  Vista actual cambió: Δ stock {currentMonthlyCloseDrift.stockDelta.toLocaleString('es-ES')} · Δ filas {currentMonthlyCloseDrift.rowDelta.toLocaleString('es-ES')}
+              {opening && (
+                <span className="font-semibold text-teal-800">
+                  Base fija de {opening.monthLabel} · {opening.totalStock.toLocaleString('es-ES')} unidades más los movimientos posteriores
                 </span>
               )}
-              {previousMonthlyClose && (
-                <span>Inicio: {previousMonthlyClose.totalStock.toLocaleString('es-ES')}</span>
+              {isEditModeActive && closeMonthKey && monthlyCloseSaveDisabledReason && (
+                <span role="status" className="font-semibold text-amber-800">{monthlyCloseSaveDisabledReason}</span>
               )}
               <button
                 onClick={() => void saveMonthlyClose()}
@@ -6239,7 +6149,7 @@ function InventoryPage() {
           )}
 
           {(!isCompact || compactInventoryPanel === 'stock') && (
-            <DataSection title="Stock por producto por lote y bodega" subtitle="Acumulado hasta el mes seleccionado." tone="violet" onDownload={async () => {
+            <DataSection title="Stock por producto por lote y bodega" subtitle={periodEnd ? `Saldo al ${periodEnd.toLocaleDateString('es-ES')} · El cierre incluye todas las bodegas de Canet.` : 'Acumulado de todos los movimientos.'} tone="violet" onDownload={async () => {
               openTablePdf(
                 'Inventario - Stock por producto/lote/bodega',
                 `dashboard-stock-${periodFileKey}.pdf`,
