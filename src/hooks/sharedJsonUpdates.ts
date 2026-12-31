@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 
-type Listener = (revision?: string) => void;
+type Listener = (revision?: string, payload?: unknown) => void;
 type Watch = {
   channel: ReturnType<typeof supabase.channel>;
   listeners: Set<Listener>;
@@ -9,8 +9,8 @@ const watches = new Map<string, Watch>();
 let timer: number | undefined;
 let checking = false;
 
-// Realtime can omit large JSON values. Treat events as signals, never as the saved
-// document. If an event is lost, check just the versions of the open documents.
+// Realtime can omit large JSON values. Check just the versions of open documents
+// so a missed or truncated message can be recovered without a full refresh.
 async function checkVersions() {
   if (checking || document.visibilityState === 'hidden' || !navigator.onLine || !watches.size) return;
   checking = true;
@@ -39,7 +39,10 @@ export function watchSharedJson(key: string, refresh: Listener) {
     const channel = supabase.channel('shared-json:' + key)
       .on('postgres_changes', {
         event: '*', schema: 'public', table: 'shared_json_state', filter: 'key=eq.' + key,
-      }, () => listeners.forEach(listener => listener()))
+      }, change => {
+        const row = change.new as { key?: string; updated_at?: string; payload?: unknown };
+        if (row?.key === key) listeners.forEach(listener => listener(row.updated_at, row.payload));
+      })
       .subscribe();
     watch = { channel, listeners };
     watches.set(key, watch);

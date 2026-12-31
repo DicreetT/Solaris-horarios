@@ -774,6 +774,21 @@ export function useSharedJsonState<T>(
     let loadInFlight = false;
     let queuedSilentRefresh = false;
 
+    const acceptIncoming = (incomingRaw: T) => {
+      const hasPendingLocalWrites = writeVersionRef.current > lastPersistedVersionRef.current;
+      const shouldMergeIncoming = mergeIncomingWithLocal || hasPendingLocalWrites;
+      const incoming = shouldMergeIncoming
+        ? ((mergeStrategyRef.current
+            ? mergeStrategyRef.current(incomingRaw, valueRef.current)
+            : defaultMergeRemoteLocal(incomingRaw, valueRef.current)) as T)
+        : incomingRaw;
+
+      setValue(incoming);
+      valueRef.current = incoming;
+      if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(incoming)) {
+        safeWriteLocal(localCacheKeyRef.current, incoming);
+      }
+    };
     const runLoad = async (silent = false) => {
       const startVersion = writeVersionRef.current;
       const startedPending = startVersion > lastPersistedVersionRef.current;
@@ -864,19 +879,7 @@ export function useSharedJsonState<T>(
             }
           }
         }
-        const hasPendingLocalWrites = writeVersionRef.current > lastPersistedVersionRef.current;
-        const shouldMergeIncoming = mergeIncomingWithLocal || hasPendingLocalWrites;
-        const incoming = shouldMergeIncoming
-          ? ((mergeStrategyRef.current
-              ? mergeStrategyRef.current(incomingRaw, valueRef.current)
-              : defaultMergeRemoteLocal(incomingRaw, valueRef.current)) as T)
-          : incomingRaw;
-
-        setValue(incoming);
-        valueRef.current = incoming;
-        if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(incoming)) {
-          safeWriteLocal(localCacheKeyRef.current, incoming);
-        }
+        acceptIncoming(incomingRaw);
       } else {
         // En refrescos silenciosos, no pisar estado local con fallback para evitar
         // vaciar temporalmente la UI si hay lecturas inconsistentes.
@@ -948,8 +951,19 @@ export function useSharedJsonState<T>(
     };
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
     window.addEventListener('focus', onVisibilityOrFocus);
-    const unsubscribe = watchSharedJson(key, revision => {
+    const unsubscribe = watchSharedJson(key, (revision, payload) => {
       if (!active || (revision && revision === loadedRevision)) return;
+      // Versioned documents can safely merge an entire realtime event even
+      // during an HTTP outage. Other documents need the authoritative read.
+      if (optimisticConcurrency && mergeIncomingWithLocal && mergeStrategyRef.current
+          && revision && payload && typeof payload === 'object'
+          && (!protectFromEmptyOverwrite || !isEffectivelyEmpty(payload))) {
+        acceptIncoming(payload as T);
+        loadedRevision = revision;
+        setSyncError(null);
+        setLoading(false);
+        return;
+      }
       void load(true, true);
     });
 
