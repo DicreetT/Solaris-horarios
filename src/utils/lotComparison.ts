@@ -125,7 +125,7 @@ export function compareLots(d: Sources, canet: InventoryMovementRow[], huarte: I
   const op = operationalLotValues({
     year, month, canetProductos: products, canetLotes: d.lots, canetMovements: canet, huarteMovements: huarte,
     inventoryMonthlyClosures: d.closures ?? [], lotAssemblyFinalizations: d.final ?? [], traceabilityDossier: d.dossier,
-    albaranesState: d.documents, inventoryStockControlSnapshot: d.snapshot, huarteVisualStockByLotCache: d.cache,
+    albaranesState: d.documents, movementTypes: types, asOf: date,
     records: d.control?.records ?? [],
   });
   const adjustments = new Map<string, string[]>();

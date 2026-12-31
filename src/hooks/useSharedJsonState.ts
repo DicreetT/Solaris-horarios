@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { watchSharedJson } from './sharedJsonUpdates';
 import { supabase } from '../lib/supabase';
 import { persistSharedJsonWithCas } from '../utils/sharedJsonConcurrency';
 import { readSharedJsonDrafts, writeSharedJsonDraft, acknowledgeSharedJsonDrafts, browserDraftStorage } from '../utils/sharedJsonDrafts';
@@ -507,7 +508,9 @@ export function useSharedJsonState<T>(
     preferRemoteSnapshot = false,
     mergeBeforePersist = false,
     mergeStrategy,
-    mergeIncomingWithLocal = true,
+    // Only merge on read for versioned or explicitly collaborative documents.
+    // Generic merge strategies may prefer a stale local copy, even the initial seed.
+    mergeIncomingWithLocal = optimisticConcurrency,
     enableHistory = false,
     historyByReportDate = false,
     maxHistoryEntries = DEFAULT_SHARED_JSON_HISTORY_LIMIT,
@@ -767,10 +770,13 @@ export function useSharedJsonState<T>(
       }
     }
 
+    let loadedRevision: string | undefined;
     let loadInFlight = false;
     let queuedSilentRefresh = false;
 
     const runLoad = async (silent = false) => {
+      const startVersion = writeVersionRef.current;
+      const startedPending = startVersion > lastPersistedVersionRef.current;
       if (!silent && !hasWarmCache) setLoading(true);
       let data: any;
       let error: any;
@@ -778,7 +784,7 @@ export function useSharedJsonState<T>(
         const result = await withTimeout<{ data: any; error: any }>(
           supabase
             .from('shared_json_state')
-            .select('payload,updated_by')
+            .select('payload,updated_by,updated_at')
             .eq('key', key)
             .maybeSingle(),
           20000,
@@ -807,6 +813,15 @@ export function useSharedJsonState<T>(
       }
 
       setSyncError(null);
+      const pending = writeVersionRef.current > lastPersistedVersionRef.current;
+      if (startVersion !== writeVersionRef.current || (startedPending && !pending) || (pending && !optimisticConcurrency)) {
+        // A read that predates a save must not undo the newer local version.
+        if (!pending) queuedSilentRefresh = true;
+        if (!silent) setLoading(false);
+        return;
+      }
+      if (silent && loadedRevision && loadedRevision === data?.updated_at) return;
+      loadedRevision = data?.updated_at;
       const hasPayload = data && Object.prototype.hasOwnProperty.call(data, 'payload');
       if (hasPayload && data?.payload !== undefined) {
         const incomingRaw = ((data.payload as T) ?? fallbackRef.current);
@@ -933,38 +948,10 @@ export function useSharedJsonState<T>(
     };
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
     window.addEventListener('focus', onVisibilityOrFocus);
-    const channel = supabase
-      .channel(`shared-json:${key}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'shared_json_state',
-          filter: `key=eq.${key}`,
-        },
-        (payload: any) => {
-          if (!active) return;
-          const nextRaw = payload?.new?.payload;
-          if (nextRaw === undefined) return;
-          if (protectFromEmptyOverwrite && isEffectivelyEmpty(nextRaw) && !isEffectivelyEmpty(valueRef.current)) {
-            return;
-          }
-          const hasPendingLocalWrites = writeVersionRef.current > lastPersistedVersionRef.current;
-          const shouldMergeIncoming = mergeIncomingWithLocal || hasPendingLocalWrites;
-          const next = shouldMergeIncoming
-            ? ((mergeStrategyRef.current
-                ? mergeStrategyRef.current(nextRaw, valueRef.current)
-                : defaultMergeRemoteLocal(nextRaw, valueRef.current)) as T)
-            : (nextRaw as T);
-          setValue(next as T);
-          valueRef.current = next as T;
-          if (protectFromEmptyOverwrite && !preferRemoteSnapshot && !isEffectivelyEmpty(next)) {
-            safeWriteLocal(localCacheKeyRef.current, next as T);
-          }
-        },
-      )
-      .subscribe();
+    const unsubscribe = watchSharedJson(key, revision => {
+      if (!active || (revision && revision === loadedRevision)) return;
+      void load(true, true);
+    });
 
     return () => {
       active = false;
@@ -975,7 +962,7 @@ export function useSharedJsonState<T>(
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
-      void supabase.removeChannel(channel);
+      unsubscribe();
     };
   }, [key, initializeIfMissing, mergeIncomingWithLocal, persist, pollIntervalMs, protectFromEmptyOverwrite, optimisticConcurrency, preferRemoteSnapshot]);
 

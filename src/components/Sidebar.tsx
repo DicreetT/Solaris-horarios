@@ -123,7 +123,6 @@ const roleSpecificSidebarItemsByUser: Record<string, RoleSidebarItem[]> = {
         { path: '/finanzas-operativas?view=promociones', label: 'Cupones y descuentos', icon: Tags },
         stockAreaSidebarItem,
         traceabilitySidebarItem,
-        { path: '/despachos', label: 'Despachos', icon: Truck },
         {
             path: '/facturacion?tab=cash',
             label: 'Efectivo nave',
@@ -254,6 +253,11 @@ function Sidebar({ isOpen, onClose, isCollapsed, onToggleCollapse, onOpenPasswor
             }
             return item;
         });
+
+    if (effectiveUserKey === 'anabella') {
+        const dailyIndex = roleNavigationItems.findIndex(item => item.path === '/eventos-inventario');
+        roleNavigationItems.splice(dailyIndex + 1, 0, { path: '/despachos', label: 'Despachos', icon: Truck });
+    }
 
     // Close user menu when clicking outside
     useEffect(() => {

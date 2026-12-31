@@ -114,6 +114,77 @@ async function testService(openUser) {
   races = 0;
   console.log('PASS: Itzi, concurrent incidents, product and lot, delivery counts, common close and cross-month review');
 }
+async function testStockCutoff(openUser) {
+  const lot = { producto:'AV', lote:'2603A08', bodega:'CANET' };
+  const prefix = 'stock.AV · 2603A08 · CANET.';
+  const override = prefix + 'Stock Lunaris';
+  const source = 'inventory_stock_control_snapshot_v1';
+  put(source, {updatedAt:'2026-12-30T09:00:00Z',canetVisibleStockRows:[
+    {...lot,stock:1173}, {...lot,lote:'A99',stock:987},
+  ]});
+  put('inventory_canet_lotes_v1', [lot]);
+  put('inventory_monthly_closures_v1', [
+    {scope:'canet',monthKey:'2026-10',rows:[{...lot,stock:1250}]},
+    {scope:'canet',monthKey:'2026-11',rows:[{...lot,stock:1185}]},
+    {scope:'canet',monthKey:'2026-12',rows:[{...lot,stock:999}]},
+  ]);
+  put(key,{records:[{id:'current',year:2026,month:12,process:'inventario_stock',status:'pendiente',
+    fields:{[override]:'1094',[prefix+'Stock Zoho']:'1094',[prefix+'Stock físico']:'1094',
+      __manualOverrideKeys:JSON.stringify([override])},checklist:{},attachments:{}}]});
+  const movement = (id,fecha,qty) => ({...lot,inventory_id:'canet',id,fecha,cantidad:Math.abs(qty),
+    cantidad_signed:qty,afecta_stock:'SI',tipo_movimiento:'venta'});
+  movements.splice(0,movements.length,movement(1,'2026-11-30',100),movement(2,'2026-12-02',-12),
+    {...movement(3,'2026-12-29',-77),lote:'A08'}, {...movement(4,'2026-12-30',-2),tipo_movimiento:'traspaso'},
+    movement(5,'2026-12-31',-25), {...movement(6,'2026-12-29',-90),afecta_stock:'NO'});
+  const page = await openUser('Anabella');
+  await page.clock.setFixedTime(new Date('2026-12-30T12:00:00Z'));
+  const url = month => urlFor(2026,month).replace('sistemas_analytics','inventario_stock');
+  await page.goto(url(12));
+  const table = page.getByRole('group',{name:'Filtros de stock'}).locator('..');
+  const rows = table.locator('tbody tr');
+  const cell = i => rows.locator('td').nth(i);
+  await expect(rows).toHaveCount(1);
+  await expect(table).toContainText('Saldo de Lunaris al 30/12/2026');
+  await expect(cell(5)).toContainText('Calculado 1094');
+  const links = await page.locator('aside button').evaluateAll(nodes => nodes.map(n => n.textContent.trim()));
+  assert.ok(links.includes('Evento diario inventario'), JSON.stringify(links));
+  assert.equal(links[links.indexOf('Evento diario inventario')+1], 'Despachos');
+  assert.equal(links.filter(href => href === 'Despachos').length,1);
+  const red = cell(7).locator('.bg-red-50');
+  await expect(cell(7)).toContainText('Lunaris 1094 ✓');
+  await expect(red).toHaveCount(0);
+  await cell(6).locator('input').fill('');
+  await expect(cell(7)).toContainText('Físico —');
+  await cell(6).locator('input').fill('1093');
+  await expect(red).toHaveText('Físico 1093 (-1)');
+  await cell(4).locator('input').fill('1093');
+  await expect(red).toHaveText('Lunaris 1094 (+1)');
+  await cell(6).locator('input').fill('1094');
+  await expect(red).toHaveText('Zoho 1093 (-1)');
+  await cell(4).locator('input').fill('1094');
+  await cell(6).locator('input').fill('1093');
+  const version = records.get(key).updated_at;
+  movements.push(movement(7,'2026-12-30',-3));
+  await page.getByRole('button',{name:'Recargar sugeridos'}).click();
+  await expect(cell(5)).toContainText('Calculado 1091');
+  await expect(cell(5).locator('input')).toHaveValue('1094');
+  await expect(cell(6).locator('input')).toHaveValue('1093');
+  await expect(red).toHaveCount(3);
+  await expect(red.last()).toContainText('Lunaris 1091 ≠');
+  assert.equal(records.get(key).updated_at,version);
+  await page.getByRole('button',{name:'Generar informe',exact:true}).click();
+  await confirmed(page);
+  const saved = records.get(key).payload;
+  assert.equal(saved.records[0].fields[override],'1094');
+  const report = saved.reports[0].parts[0].tables.find(t=>t.title==='Stock por producto, lote y bodega');
+  assert.equal(report.rows[0][5],'1091');
+  assert.equal(report.rows[0][7],'Zoho 1094 ≠ · Físico 1093 ≠ · Lunaris 1091 ≠');
+  await page.goto(url(11));
+  await expect(cell(5).locator('input')).toHaveValue('1185');
+  assert.equal(records.get(source).payload.canetVisibleStockRows[0].stock,1173);
+  assert.deepEqual(issues,[]);
+  console.log('PASS: closed period, current-day stock, ignored stale panel, manual counts, refresh and report');
+}
 async function testStockFilters(openUser) {
   movements.length = 0;
   const source = 'inventory_stock_control_snapshot_v1';
@@ -125,6 +196,10 @@ async function testStockFilters(openUser) {
     {producto:'RG', lote:'A08', bodega:'MAS BORRAS', stock:16},
   ] });
   const original = JSON.stringify(records.get(source));
+  movements.push(...records.get(source).payload.canetVisibleStockRows.map((row,id) => ({
+    ...row,id:id+1, inventory_id:row.bodega==='HUARTE'?'huarte':'canet', fecha:'2026-12-01',
+    cantidad:row.stock, cantidad_signed:row.stock, afecta_stock:'SI', tipo_movimiento:'entrada_bruto',
+  })));
   const page = await openUser('Anabella');
   await page.goto(urlFor(2026, 12).replace('sistemas_analytics','inventario_stock'));
   const filters = page.getByRole('group', {name:'Filtros de stock'});
@@ -425,6 +500,10 @@ async function testCorrections(openUser) {
   put('inventory_stock_control_snapshot_v1',{canetVisibleStockRows:[
     {...lot,bodega:'CANET',stock:40},{...lot,bodega:'HUARTE',stock:60}
   ]});
+  const lastMonth = new Date(year,month-2,1);
+  put('inventory_monthly_closures_v1',[{scope:'huarte',
+    monthKey:lastMonth.getFullYear()+'-'+String(lastMonth.getMonth()+1).padStart(2,'0'),
+    rows:[{...lot,bodega:'HUARTE',stock:60}]}]);
   movements.splice(0,movements.length,{...lot,inventory_id:'canet',id:1,fecha:day,bodega:'CANET',cantidad:40,signo:1,tipo_movimiento:'entrada_bruto',afecta_stock:'SI'});
   const originData = () => JSON.stringify([...records].filter(([k])=>k!==key));
   const unchanged = originData();
@@ -470,9 +549,10 @@ async function testCorrections(openUser) {
   await filters.getByRole('button', {name:'Limpiar filtros'}).click();
   await badge.click();
   await expect(page.getByText('Comprobado en Huarte',{exact:true})).toBeVisible();
+  const priorVersion = records.get(key).updated_at;
   await page.getByRole('button',{name:'Recargar sugeridos'}).click();
-  await confirmed(page);
   await expect(badge.locator('xpath=ancestor::td').locator('input')).toHaveValue('0');
+  assert.equal(records.get(key).updated_at,priorVersion);
   await save(page);
   await confirmed(page);
   await page.reload();
@@ -676,6 +756,11 @@ async function testComparison(openUser) {
         if (url.pathname !== '/rest/v1/shared_json_state') return send([]);
         const method = request.method(), body = method === 'GET' ? null : request.postDataJSON();
         const id = url.searchParams.get('key')?.replace(/^eq\./, '') || body?.key;
+        if (method === 'GET' && id?.startsWith('in.(')) {
+          assert.equal(url.searchParams.get('select'),'key,updated_at');
+          const keys = id.slice(4,-1).split(',');
+          return send(keys.filter(k=>records.has(k)).map(k=>({key:k, updated_at:records.get(k).updated_at})));
+        }
         if (id === key && fail) return send({message:'Offline'}, 503);
         if (method === 'GET') return send(records.get(id) || null);
         // Force two writes based on the exact same version, regardless of browser speed.
@@ -701,6 +786,7 @@ async function testComparison(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_STOCK_CUTOFF) return await testStockCutoff(openUser);
     if (process.env.TEST_STOCK_FILTERS) return await testStockFilters(openUser);
     if (process.env.TEST_DAMAGE) return await testAssemblyDamage(openUser);
     if (process.env.TEST_REVIEWS) return await testParticipantReviews(openUser);
@@ -708,6 +794,9 @@ async function testComparison(openUser) {
     if (process.env.TEST_COMPARISON) return await testComparison(openUser);
     if (process.env.TEST_REPORTS) return await testReports(openUser);
     await testService(openUser);
+    put('inventory_monthly_closures_v1', [{scope:'canet',monthKey:'2026-11',rows:[
+      {producto:'AV',lote:'A07',bodega:'CANET',stock:122}, {producto:'SV',lote:'A37',bodega:'CANET',stock:108},
+    ]}]);
     for (const name of ['Esteban', 'Heidy']) {
       const page = await openUser(name);
       pages.push(page);
@@ -740,11 +829,11 @@ async function testComparison(openUser) {
     await a.getByLabel('Cupón para la campaña').selectOption('one');
     await save(a);
     await confirmed(a);
-    await expect(target(b)).toHaveValue('8', {timeout:14000});
+    await expect(target(b)).toHaveValue('8', {timeout:6000});
     await expect(action(b)).toHaveValue('Correo a clientes');
     await save(b);
     await confirmed(b);
-    await expect(action(a)).toHaveValue('Correo a clientes', {timeout:14000});
+    await expect(action(a)).toHaveValue('Correo a clientes', {timeout:6000});
     await target(a).fill('9');
     await action(b).fill('Correo y redes');
     collide = true;

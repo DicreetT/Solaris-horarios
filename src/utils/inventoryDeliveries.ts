@@ -33,6 +33,7 @@ export type Delivery = {
   dateKey: string;
   invoice: string;
   customer: string;
+  warehouse?: string;
   transfer?: boolean;
   manual?: boolean;
   movementIds?: number[];
@@ -52,6 +53,8 @@ export const buildTablesFromArchive = (dateKey: string, archives: BillingArchive
     const customer = clean(order.customerName) || 'Cliente sin nombre';
     const products: string[] = [];
     const transfer = clean(order.movementType).toLowerCase() === 'traspaso';
+    const warehouse = transfer ? clean(order.transferOrigin) || clean(order.sourceWarehouse)
+      : clean(order.sourceWarehouse) || clean(order.transferOrigin);
     const rows: InventoryDailySimpleRow[] = [];
     (Array.isArray(order.lines) ? order.lines : []).forEach((line, lineIndex) => {
       const row: InventoryDailySimpleRow = {
@@ -60,7 +63,7 @@ export const buildTablesFromArchive = (dateKey: string, archives: BillingArchive
         lote: clean(line.lote),
         cantidad: clean(line.quantity),
         cliente: customer,
-        origen: clean(order.sourceWarehouse || order.transferOrigin),
+        origen: warehouse,
         destino: clean(order.transferDestination),
         observation: clean(order.invoiceNumber),
       };
@@ -72,7 +75,7 @@ export const buildTablesFromArchive = (dateKey: string, archives: BillingArchive
     deliveries.push({
       key: clean(order.id) ? 'order:' + clean(order.id) : 'legacy:' + dateKey + ':' + orderIndex + ':' + clean(order.invoiceNumber),
       movementIds: (order.lines || []).map(line => Number(line.movementId)).filter(id => Number.isSafeInteger(id) && id > 0),
-      dateKey, transfer, rows, invoice: clean(order.invoiceNumber),
+      dateKey, transfer, warehouse, rows, invoice: clean(order.invoiceNumber),
       customer: (transfer && clean(order.transferDestination)) || customer,
     });
     const prev = clientsByName.get(customer);
@@ -129,6 +132,9 @@ export function collectDeliveries(archives: BillingArchiveEntry[], queue: Dispat
         stored.delete(row.id);
         return saved || row;
       });
+      if (!delivery.warehouse) {
+        delivery.warehouse = [...new Set(delivery.rows.map(row => clean(row.origen)).filter(Boolean))].join(' · ');
+      }
       if (!delivery.transfer) delivery.customer = clean(delivery.rows[0]?.cliente) || delivery.customer;
       result.push(delivery);
     }

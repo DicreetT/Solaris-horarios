@@ -58,7 +58,7 @@ export function PendingDeliveries({ tracking, today, busy, error, retry }: {
 }) {
   const [search, setSearch] = useState('');
   const pending = tracking.items.filter(item => !item.manual && !tracking.receipts[item.key]?.received);
-  const matches = pending.filter(item => [item.customer, reference(item), item.dateKey, products(item)]
+  const matches = pending.filter(item => [item.customer, reference(item), item.warehouse, item.dateKey, products(item)]
     .join(' ').toLowerCase().includes(search.trim().toLowerCase()));
   const [limit, setLimit] = useState(50);
   return <details className="group rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -77,7 +77,7 @@ export function PendingDeliveries({ tracking, today, busy, error, retry }: {
       <p>Comprueba la entrega con el transportista y marca «Recibido» una vez por pedido. Al confirmarlo, desaparece de pendientes y la entrega queda reflejada en los movimientos de Canet.</p>
       {error && <p role="alert" className="text-amber-900">Puede faltar información. <button type="button" className="font-bold underline" onClick={retry}>Volver a consultar</button></p>}
       <UndoReceipt tracking={tracking} items={tracking.items} />
-      <input type="search" aria-label="Buscar entregas pendientes" placeholder="Buscar por cliente, factura o lote" value={search}
+      <input type="search" aria-label="Buscar entregas pendientes" placeholder="Buscar cliente, factura, lote o bodega" value={search}
         onChange={event => { setSearch(event.target.value); setLimit(50); }} className="w-full rounded-lg border border-slate-200 px-3 py-2 sm:max-w-sm" />
       <ul className="max-h-96 divide-y divide-slate-100 overflow-y-auto">
         {matches.slice(0, limit).map(item => <li key={item.key} className="flex flex-wrap items-center gap-3 py-3 pr-2">
@@ -86,6 +86,10 @@ export function PendingDeliveries({ tracking, today, busy, error, retry }: {
           <div className="min-w-[140px] flex-1 break-words">
             <p className="font-bold text-slate-900">{item.customer || 'Sin cliente'} · {reference(item)}</p>
             <p className="text-xs text-slate-600">{products(item)}</p>
+          </div>
+          <div className="min-w-28 text-xs">
+            <p className="font-semibold text-slate-500">Bodega de salida</p>
+            <p className="font-bold text-teal-900">{item.warehouse || 'Sin registrar'}</p>
           </div>
           <ReceiptButton item={item} tracking={tracking} />
         </li>)}

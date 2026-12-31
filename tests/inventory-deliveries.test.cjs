@@ -41,3 +41,17 @@ test('repeated archive entries and queue snapshots produce one shipment with its
   assert.equal(items[0].dateKey,'2026-12-28');
   assert.equal(items[0].rows.length,2);
 });
+
+test('pending deliveries retain dispatch warehouse even without lines or with edited daily rows', () => {
+  const orders = [
+    {...order,id:'s',sourceWarehouse:'HUARTE',lines:[]},
+    {...order,id:'t',sourceWarehouse:'CANET',movementType:'traspaso',transferOrigin:'MAS BORRAS',transferDestination:'HUARTE'},
+    {...order,id:'u',sourceWarehouse:'CANET',lines:[{productCode:'AV'}]},
+    {...order,id:'v',lines:[{productCode:'AV'}]},
+  ];
+  const dateKey = '2026-12-29';
+  const items = collectDeliveries([{dateKey,orders}],[],[{dateKey,manualTables:{shipments:[
+    {id:'u_0_AV',cliente:'corregido'}, {id:'v_0_AV',origen:'OTRA'},
+  ]}}]);
+  assert.deepEqual(items.map(item=>item.warehouse),['HUARTE','MAS BORRAS','CANET','OTRA']);
+});
