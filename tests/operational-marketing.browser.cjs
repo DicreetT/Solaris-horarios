@@ -114,6 +114,68 @@ async function testService(openUser) {
   races = 0;
   console.log('PASS: Itzi, concurrent incidents, product and lot, delivery counts, common close and cross-month review');
 }
+async function testStockFilters(openUser) {
+  movements.length = 0;
+  const source = 'inventory_stock_control_snapshot_v1';
+  put(source, { canetVisibleStockRows: [
+    {producto:'SV', lote:'A37', bodega:'CANET', stock:12},
+    {producto:'SV', lote:'A36', bodega:'CANET', stock:13},
+    {producto:'SV', lote:'A37', bodega:'HUARTE', stock:14},
+    {producto:'AV', lote:'A07', bodega:'HUARTE', stock:15},
+    {producto:'RG', lote:'A08', bodega:'MAS BORRAS', stock:16},
+  ] });
+  const original = JSON.stringify(records.get(source));
+  const page = await openUser('Anabella');
+  await page.goto(urlFor(2026, 12).replace('sistemas_analytics','inventario_stock'));
+  const filters = page.getByRole('group', {name:'Filtros de stock'});
+  const warehouse = filters.getByRole('combobox', {name:'Filtrar por bodega'});
+  const product = filters.getByRole('combobox', {name:'Filtrar por producto'});
+  const clear = filters.getByRole('button', {name:'Limpiar filtros'});
+  const rows = filters.locator('..').locator('tbody tr');
+  const optionValues = control => control.locator('option').evaluateAll(options => options.map(o => o.value));
+  await expect(rows).toHaveCount(5);
+  const version = records.get(key).updated_at;
+  await warehouse.selectOption('CANET');
+  await expect(rows).toHaveCount(2);
+  assert.deepEqual(await optionValues(product), ['', 'SV']);
+  await expect(filters).toContainText('2 de 5 filas');
+  await rows.first().locator('td').last().locator('input').fill('Revisado en Canet');
+  await warehouse.selectOption('HUARTE');
+  await expect(rows).toHaveCount(2);
+  assert.deepEqual(await optionValues(product), ['', 'AV', 'SV']);
+  await product.selectOption('AV');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.locator('td').nth(3).locator('input')).toHaveValue('HUARTE');
+  await clear.click();
+  await product.selectOption('SV');
+  await expect(rows).toHaveCount(3);
+  assert.deepEqual(await optionValues(warehouse), ['', 'CANET', 'HUARTE']);
+  await warehouse.selectOption('HUARTE');
+  await expect(rows).toHaveCount(1);
+  assert.equal(records.get(key).updated_at, version);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await filters.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.getByRole('button',{name:'Generar informe',exact:true}).click();
+  await confirmed(page);
+  const report = records.get(key).payload.reports.find(r => r.process === 'inventario_stock');
+  const table = report.parts[0].tables.find(t => t.title === 'Stock por producto, lote y bodega');
+  assert.equal(table.rows.length, 5);
+  assert.ok(table.rows.some(row => row.includes('Revisado en Canet')));
+  await expect(rows).toHaveCount(1);
+  await clear.click();
+  await expect(rows).toHaveCount(5);
+  await warehouse.selectOption('MAS BORRÁS');
+  assert.deepEqual(await optionValues(product), ['', 'RG']);
+  await page.reload();
+  await expect(rows).toHaveCount(5);
+  await expect(warehouse).toHaveValue('');
+  await expect(product).toHaveValue('');
+  await warehouse.selectOption('CANET');
+  await expect(rows.first().locator('td').last().locator('input')).toHaveValue('Revisado en Canet');
+  assert.equal(JSON.stringify(records.get(source)), original);
+  assert.deepEqual(issues, []);
+  console.log('PASS: linked stock filters, mobile layout, hidden edits, complete report and reload');
+}
 async function testAssemblyDamage(openUser) {
   const date = '2026-12-10';
   const lots = [{producto:'SV', lote:'2606A37'}, {producto:'AV', lote:'2606A07'}];
@@ -401,6 +463,11 @@ async function testCorrections(openUser) {
   const badge = page.getByText('Corregido desde Comparativa',{exact:true});
   await expect(badge).toBeVisible({timeout:15000});
   await expect(badge.locator('xpath=ancestor::td').locator('input')).toHaveValue('0');
+  const filters = page.getByRole('group', {name:'Filtros de stock'});
+  await filters.getByRole('combobox', {name:'Filtrar por producto'}).selectOption('ISO');
+  await expect(filters.getByRole('combobox', {name:'Filtrar por bodega'}).locator('option')).toHaveText(['Todas las bodegas', 'CANET']);
+  await expect(badge).toHaveCount(0);
+  await filters.getByRole('button', {name:'Limpiar filtros'}).click();
   await badge.click();
   await expect(page.getByText('Comprobado en Huarte',{exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Recargar sugeridos'}).click();
@@ -634,6 +701,7 @@ async function testComparison(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_STOCK_FILTERS) return await testStockFilters(openUser);
     if (process.env.TEST_DAMAGE) return await testAssemblyDamage(openUser);
     if (process.env.TEST_REVIEWS) return await testParticipantReviews(openUser);
     if (process.env.TEST_CORRECTIONS) return await testCorrections(openUser);

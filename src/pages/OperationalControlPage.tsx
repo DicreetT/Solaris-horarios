@@ -1583,6 +1583,38 @@ function shouldForceAutomaticTableValue(_tableId: string, _column: string) {
   return false;
 }
 
+const ALL_STOCK = { warehouse: '', product: '' };
+
+function filterStockLines(lines: string[], filters: typeof ALL_STOCK, read: (row: string, column: string) => string) {
+  const warehouses = new Set<string>();
+  const products = new Set<string>();
+  const rows = lines.filter(row => {
+    // Keep zero balances available for reconciliation in the full table only.
+    const stock = parseControlNumber(read(row, 'Stock Lunaris'));
+    if (stock != null && stock <= 0) return !filters.warehouse && !filters.product;
+    const warehouse = formatInventoryWarehouseLabel(read(row, 'Bodega'));
+    const product = operationalProductCode(read(row, 'Producto'));
+    const matchesWarehouse = !filters.warehouse || warehouse === filters.warehouse;
+    const matchesProduct = !filters.product || product === filters.product;
+    // Each selector offers the choices available under the other filter.
+    if (matchesProduct && warehouse) warehouses.add(warehouse);
+    if (matchesWarehouse && product) products.add(product);
+    return matchesWarehouse && matchesProduct;
+  });
+  // Keep the selection visible if a shared edit removes the last matching line.
+  if (filters.warehouse) warehouses.add(filters.warehouse);
+  if (filters.product) products.add(filters.product);
+  const productLabel = (code: string) => {
+    const item = PRODUCT_OPTIONS.find(option => option.code === code);
+    return item ? `${item.label} (${item.code})` : code;
+  };
+  return {
+    rows,
+    warehouses: [...warehouses].sort((a, b) => a.localeCompare(b, 'es')),
+    products: [...products].map(code => ({ code, label: productLabel(code) })).sort((a, b) => a.label.localeCompare(b.label, 'es')),
+  };
+}
+
 function parseExtraRows(value: string | undefined) {
   if (!value) return [] as string[];
   try {
@@ -2020,6 +2052,8 @@ export default function OperationalControlPage() {
   const [year, setYear] = useState(today.getFullYear());
   const [month, setMonth] = useState(today.getMonth() + 1);
   const [selectedProcess, setSelectedProcess] = useState<ProcessKey>('inventario_stock');
+  const [stockFilters, setStockFilters] = useState(ALL_STOCK);
+  useEffect(() => setStockFilters(ALL_STOCK), [selectedProcess, year, month]);
   const records = normalizedState.records;
   const closures = normalizedState.monthClosures;
   const monthClosure = getMonthClosure(closures, year, month);
@@ -2689,6 +2723,11 @@ export default function OperationalControlPage() {
 
   const setFieldValue = (key: string, value: string) => {
     if (!canEditActiveProcess) return;
+    // Keep an edited line in view when changing the field it was filtered by.
+    if (key.startsWith('stock.')) {
+      if (stockFilters.warehouse && key.endsWith('.Bodega')) setStockFilters(prev => ({ ...prev, warehouse: '' }));
+      if (stockFilters.product && key.endsWith('.Producto')) setStockFilters(prev => ({ ...prev, product: '' }));
+    }
     if (Object.prototype.hasOwnProperty.call(automaticFieldValues, key) || Object.prototype.hasOwnProperty.call(automaticTableValues, key)) {
       setDraftManualOverrideKeys((prev) => new Set(prev).add(key));
     }
@@ -2697,6 +2736,7 @@ export default function OperationalControlPage() {
 
   const addTableLine = (table: TableDefinition) => {
     if (!canEditActiveProcess) return;
+    if (table.id === 'stock') setStockFilters(ALL_STOCK);
     setDraftFields((prev) => {
       const key = tableRowsKey(table.id);
       const extraRows = parseExtraRows(prev[key] ?? currentRecord?.fields[key]);
@@ -3872,7 +3912,25 @@ export default function OperationalControlPage() {
                 {activeDefinition.tables?.map((table) => {
                   const statusMatrix = isStatusMatrix(table.columns);
                   const generatedRows = automaticTableRows.get(table.id) || [];
-                  const rows = tableLines(table);
+                  const allRows = tableLines(table);
+                  const generated = new Set(generatedRows);
+                  const readCell = (row: string, column: string) => {
+                    const key = fieldKey(table.id, row, column);
+                    const autoValue = automaticTableValues[key];
+                    const hasManualValue = Object.prototype.hasOwnProperty.call(draftFields, key)
+                      && (autoValue === undefined || (draftManualOverrideKeys.has(key)
+                        && !(generated.has(row) && shouldForceAutomaticTableValue(table.id, column))));
+                    return { key, autoValue, hasManualValue, cellValue: hasManualValue ? draftFields[key] : autoValue ?? '' };
+                  };
+                  // Filter only the displayed rows. Saving and reporting always use the full table.
+                  const stockView = table.id === 'stock'
+                    ? filterStockLines(allRows, stockFilters, (row, column) => {
+                      const { key, cellValue } = readCell(row, column);
+                      // Don't hide the row mid-entry when someone types a zero.
+                      return column === 'Stock Lunaris' && key in edits ? '' : cellValue;
+                    })
+                    : null;
+                  const rows = stockView?.rows ?? allRows;
                   const canAddRows = tableSupportsExtraRows(table) && generatedRows.length === 0;
                   return (
                   <section key={table.id} className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -3892,6 +3950,36 @@ export default function OperationalControlPage() {
                         </button>
                       )}
                     </div>
+                    {stockView && (
+                      <div role="group" aria-label="Filtros de stock" className="flex flex-wrap items-end gap-3 border-b border-slate-200 px-3 py-3">
+                        <label className="min-w-0 flex-1 basis-44 text-xs font-bold text-slate-700 sm:max-w-56">
+                          Bodega
+                          <select aria-label="Filtrar por bodega" value={stockFilters.warehouse}
+                            onChange={event => setStockFilters({ ...stockFilters, warehouse: event.target.value })}
+                            className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-950 focus:ring-2 focus:ring-teal-200">
+                            <option value="">Todas las bodegas</option>
+                            {stockView.warehouses.map(name => <option key={name} value={name}>{name}</option>)}
+                          </select>
+                        </label>
+                        <label className="min-w-0 flex-1 basis-52 text-xs font-bold text-slate-700 sm:max-w-64">
+                          Producto
+                          <select aria-label="Filtrar por producto" value={stockFilters.product}
+                            onChange={event => setStockFilters({ ...stockFilters, product: event.target.value })}
+                            className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-950 focus:ring-2 focus:ring-teal-200">
+                            <option value="">Todos los productos</option>
+                            {stockView.products.map(item => <option key={item.code} value={item.code}>{item.label}</option>)}
+                          </select>
+                        </label>
+                        <button type="button" onClick={() => setStockFilters(ALL_STOCK)}
+                          disabled={!stockFilters.warehouse && !stockFilters.product}
+                          className="inline-flex h-10 items-center gap-1.5 rounded-lg px-2 text-xs font-bold text-teal-800 hover:bg-teal-50 disabled:text-slate-400">
+                          <RotateCcw size={14} /> Limpiar filtros
+                        </button>
+                        <span aria-live="polite" className="ml-auto py-3 text-xs font-semibold tabular-nums text-slate-600">
+                          {rows.length} de {allRows.length} filas
+                        </span>
+                      </div>
+                    )}
                     <div className="overflow-x-auto">
                       <table className={`w-full border-collapse text-sm ${statusMatrix ? 'min-w-[620px]' : 'min-w-[980px]'}`}>
                         <thead>
@@ -3904,51 +3992,24 @@ export default function OperationalControlPage() {
                         </thead>
                         <tbody>
                           {rows.map((row) => {
-                            const isGeneratedRow = generatedRows.includes(row);
+                            const isGeneratedRow = generated.has(row);
                             return (
                             <tr key={row} className="border-b border-slate-100 last:border-b-0">
                               <td className="w-20 px-2 py-1.5 text-xs font-black text-slate-500">{isGeneratedRow ? 'Auto' : row}</td>
                               {table.columns.map((column) => {
-                                const key = fieldKey(table.id, row, column);
+                                const { key, autoValue, hasManualValue, cellValue } = readCell(row, column);
                                 const rowStatusKey = fieldKey(table.id, row, 'estado');
-                                const autoValue = automaticTableValues[key];
                                 const normalizedColumn = normalize(column);
-                                const forceAutoValue = isGeneratedRow
-                                  && shouldForceAutomaticTableValue(table.id, column)
-                                  && autoValue !== undefined;
-                                const hasStoredValue = Object.prototype.hasOwnProperty.call(draftFields, key);
-                                const hasManualValue = forceAutoValue
-                                  ? false
-                                  : autoValue !== undefined
-                                    ? draftManualOverrideKeys.has(key) && hasStoredValue
-                                    : hasStoredValue;
-                                const cellValue = hasManualValue ? draftFields[key] : autoValue ?? '';
                                 const isDifferenceColumn = normalizedColumn.includes('diferencia') && !normalizedColumn.includes('motivo');
                                 const zohoColumn = table.columns.find((item) => normalize(item).includes('zoho'));
                                 const lunarisColumn = table.columns.find((item) => normalize(item).includes('lunaris'));
-                                const zohoKey = zohoColumn ? fieldKey(table.id, row, zohoColumn) : '';
-                                const lunarisKey = lunarisColumn ? fieldKey(table.id, row, lunarisColumn) : '';
-                                const valueForComparison = (targetKey: string) => {
-                                  const targetAutoValue = automaticTableValues[targetKey];
-                                  const targetColumn = table.columns.find((item) => fieldKey(table.id, row, item) === targetKey) || '';
-                                  const targetForceAuto = isGeneratedRow
-                                    && shouldForceAutomaticTableValue(table.id, targetColumn)
-                                    && targetAutoValue !== undefined;
-                                  const targetHasStoredValue = Object.prototype.hasOwnProperty.call(draftFields, targetKey);
-                                  const targetHasManualValue = targetForceAuto
-                                    ? false
-                                    : targetAutoValue !== undefined
-                                      ? draftManualOverrideKeys.has(targetKey) && targetHasStoredValue
-                                      : targetHasStoredValue;
-                                  return targetHasManualValue ? draftFields[targetKey] : targetAutoValue ?? '';
-                                };
                                 const damageColumn = isAssemblyDamageColumn(table.id, column);
                                 const damageVials = damageColumn ? damageVialsFromCell(cellValue) : null;
                                 const damageProduct = table.id === 'ensamblajes' ? 'Producto ensamblado' : 'Producto';
                                 const equivalent = damageVials == null ? '' : damageBoxEquivalent(damageVials,
-                                  boxFactor(valueForComparison(fieldKey(table.id, row, damageProduct))));
-                                const zohoValue = zohoColumn ? parseControlNumber(valueForComparison(zohoKey)) : null;
-                                const lunarisValue = lunarisColumn ? parseControlNumber(valueForComparison(lunarisKey)) : null;
+                                  boxFactor(readCell(row, damageProduct).cellValue));
+                                const zohoValue = zohoColumn ? parseControlNumber(readCell(row, zohoColumn).cellValue) : null;
+                                const lunarisValue = lunarisColumn ? parseControlNumber(readCell(row, lunarisColumn).cellValue) : null;
                                 const explicitDiff = parseControlNumber(cellValue);
                                 const hasComparableValues = column !== RECEIPT_DIFFERENCE && zohoValue !== null && lunarisValue !== null;
                                 const difference = explicitDiff ?? (hasComparableValues ? zohoValue - lunarisValue : null);
@@ -4003,7 +4064,9 @@ export default function OperationalControlPage() {
                           {rows.length === 0 && (
                             <tr>
                               <td colSpan={table.columns.length + 1} className="px-3 py-8 text-center text-sm font-bold text-slate-400">
-                                Sin datos automáticos para este mes. Puedes añadir una línea manual si necesitas dejar una corrección.
+                                {stockView && (stockFilters.warehouse || stockFilters.product)
+                                  ? 'No hay filas con estos filtros. Prueba otra selección o limpia los filtros.'
+                                  : 'Sin datos automáticos para este mes. Puedes añadir una línea manual si necesitas dejar una corrección.'}
                               </td>
                             </tr>
                           )}
