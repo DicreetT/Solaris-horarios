@@ -353,9 +353,10 @@ function FoldersPage() {
         {},
         {
             userId: currentUser?.id,
-            initializeIfMissing: true,
-            pollIntervalMs: 8000,
-            protectFromEmptyOverwrite: true,
+            initializeIfMissing: false,
+            preferRemoteSnapshot: true,
+            mergeIncomingWithLocal: false,
+            pollIntervalMs: 30000,
         },
     );
     const pdfBlobCacheRef = useRef<Map<string, string>>(new Map());

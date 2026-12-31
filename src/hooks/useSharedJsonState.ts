@@ -1,3 +1,4 @@
+import { saveHistorySlot } from '../utils/sharedJsonHistorySlots';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { watchSharedJson } from './sharedJsonUpdates';
 import { supabase } from '../lib/supabase';
@@ -15,6 +16,9 @@ export type SharedJsonPersistence = {
 };
 
 type Options = {
+  // For shared approvals, keep the last acknowledged document separate from pending edits.
+  onConfirmedSnapshot?: (value: any, revision?: string) => void;
+  isCompleteSnapshot?: (value: unknown) => boolean;
   optimisticConcurrency?: boolean;
   userId?: string;
   initializeIfMissing?: boolean;
@@ -26,9 +30,18 @@ type Options = {
   mergeIncomingWithLocal?: boolean;
   enableHistory?: boolean;
   historyByReportDate?: boolean;
+  separateHistoryRows?: boolean;
   maxHistoryEntries?: number;
   isUsefulPayload?: (payload: any) => boolean;
 };
+
+// Postgres returns offsets in REST and UTC in realtime. Preserve microseconds
+// when two different commits landed within the same millisecond.
+function revisionNumber(value: string) {
+  if (/^\d+$/.test(value)) return Number(value);
+  const fraction = value.match(/\.(\d+)/)?.[1] || '';
+  return Date.parse(value) * 1000 + Number(fraction.padEnd(6, '0').slice(3, 6));
+}
 
 const pendingSharedJsonWrites = new Set<Promise<unknown>>();
 const DEFAULT_SHARED_JSON_POLL_MS = 600000;
@@ -501,6 +514,8 @@ export function useSharedJsonState<T>(
 ): [T, React.Dispatch<React.SetStateAction<T>>, boolean, SharedJsonPersistence] {
   const {
     userId,
+    onConfirmedSnapshot,
+    isCompleteSnapshot,
     optimisticConcurrency = false,
     initializeIfMissing = true,
     pollIntervalMs = DEFAULT_SHARED_JSON_POLL_MS,
@@ -513,6 +528,7 @@ export function useSharedJsonState<T>(
     mergeIncomingWithLocal = optimisticConcurrency,
     enableHistory = false,
     historyByReportDate = false,
+    separateHistoryRows = false,
     maxHistoryEntries = DEFAULT_SHARED_JSON_HISTORY_LIMIT,
     isUsefulPayload,
   } = options;
@@ -522,6 +538,16 @@ export function useSharedJsonState<T>(
   const [saveError, setSaveError] = useState<string | null>(null);
   const [localDraftSaved, setLocalDraftSaved] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const confirmedRef = useRef<{ key: string; value: T; revision?: string }>();
+  const confirmSnapshot = useCallback((value: T, revision?: string) => {
+    if (!onConfirmedSnapshot) return true;
+    const previous = confirmedRef.current;
+    if (previous?.key === key && previous.revision &&
+        (!revision || revisionNumber(previous.revision) > revisionNumber(revision))) return false;
+    confirmedRef.current = { key, value, revision };
+    onConfirmedSnapshot(value, revision);
+    return true;
+  }, [key, onConfirmedSnapshot]);
   const refreshRef = useRef<() => void>(() => {});
   const recoveryQueueRef = useRef<Promise<void>>(Promise.resolve());
   const recoveryVersionRef = useRef(0);
@@ -559,14 +585,22 @@ export function useSharedJsonState<T>(
     async (next: T): Promise<T> => {
       let payloadToStore = next;
       let previousRemotePayload: T | undefined;
+      let previousRevision: string | undefined;
+      let storedRevision: string | undefined;
       if (optimisticConcurrency) {
         const result = await withTimeout(
-          persistSharedJsonWithCas(supabase, key, next, (remote, local) => (mergeStrategyRef.current || defaultMergeRemoteLocal)(remote, local), userId),
+          persistSharedJsonWithCas(supabase, key, next, (remote, local) => {
+            if (isCompleteSnapshot && !isCompleteSnapshot(remote)) throw new Error('Lectura incompleta. Reintenta el guardado.');
+            return (mergeStrategyRef.current || defaultMergeRemoteLocal)(remote, local);
+          }, userId),
           60000,
           `shared_json_state guarded save ${key}`,
         );
         payloadToStore = result.stored;
         previousRemotePayload = result.previous;
+        previousRevision = result.previousRevision;
+        storedRevision = result.revision;
+        confirmSnapshot(result.stored, result.revision);
       } else if (mergeBeforePersist) {
         try {
           const { data, error } = await withTimeout<{ data: any; error: any }>(
@@ -605,6 +639,21 @@ export function useSharedJsonState<T>(
               updatedBy: userId || null,
               payload,
             };
+            if (separateHistoryRows) {
+              const revision = source === 'after_save' ? storedRevision : previousRevision;
+              if (revision) {
+                snapshot.id = revision;
+                if (!Number.isNaN(Date.parse(revision))) snapshot.savedAt = new Date(revision).toISOString();
+              }
+              const controller = new AbortController();
+              const timeout = window.setTimeout(() => controller.abort(), 12000);
+              try {
+                await saveHistorySlot(supabase, key, snapshot, maxHistoryEntries, controller.signal);
+              } finally {
+                window.clearTimeout(timeout);
+              }
+              return;
+            }
             const mergeHistory = (remote: any) => {
               const existing = Array.isArray(remote?.snapshots) ? remote.snapshots : [];
               const seenPayloads = new Set<string>();
@@ -699,7 +748,7 @@ export function useSharedJsonState<T>(
 
         if (
           protectFromEmptyOverwrite &&
-          !preferRemoteSnapshot &&
+          (!preferRemoteSnapshot || !!onConfirmedSnapshot) &&
           !isEffectivelyEmpty(payloadToStore) &&
           (!isUsefulPayloadRef.current || isUsefulPayloadRef.current(payloadToStore))
         ) {
@@ -741,6 +790,7 @@ export function useSharedJsonState<T>(
       return payloadToStore;
     },
     [
+      confirmSnapshot, onConfirmedSnapshot, isCompleteSnapshot, separateHistoryRows,
       enableHistory,
       historyByReportDate,
       optimisticConcurrency,
@@ -774,7 +824,9 @@ export function useSharedJsonState<T>(
     let loadInFlight = false;
     let queuedSilentRefresh = false;
 
-    const acceptIncoming = (incomingRaw: T) => {
+    const acceptIncoming = (incomingRaw: T, revision?: string) => {
+      if (!confirmSnapshot(incomingRaw, revision)) return;
+      loadedRevision = revision;
       const hasPendingLocalWrites = writeVersionRef.current > lastPersistedVersionRef.current;
       const shouldMergeIncoming = mergeIncomingWithLocal || hasPendingLocalWrites;
       const incoming = shouldMergeIncoming
@@ -810,6 +862,7 @@ export function useSharedJsonState<T>(
       } catch (err) {
         console.error(`[shared_json_state] load timeout/failure for key ${key}:`, err);
         if (active) {
+          if (onConfirmedSnapshot) loadedRevision = undefined;
           setSyncError('No se pudieron cargar los últimos cambios del equipo.');
           setLoading(false);
         }
@@ -819,6 +872,7 @@ export function useSharedJsonState<T>(
       if (!active) return;
 
       if (error) {
+        if (onConfirmedSnapshot) loadedRevision = undefined;
         console.error(`[shared_json_state] load failed for key ${key}:`, error);
         setSyncError('No se pudieron cargar los últimos cambios del equipo.');
         // Mantener último estado válido para evitar "parpadeos" (vacío -> vuelve),
@@ -836,10 +890,16 @@ export function useSharedJsonState<T>(
         return;
       }
       if (silent && loadedRevision && loadedRevision === data?.updated_at) return;
-      loadedRevision = data?.updated_at;
       const hasPayload = data && Object.prototype.hasOwnProperty.call(data, 'payload');
       if (hasPayload && data?.payload !== undefined) {
         const incomingRaw = ((data.payload as T) ?? fallbackRef.current);
+        if (isCompleteSnapshot && (!isCompleteSnapshot(data.payload) ||
+            (isEffectivelyEmpty(incomingRaw) && confirmedRef.current?.key === key &&
+              !isEffectivelyEmpty(confirmedRef.current.value)))) {
+          setSyncError('La información recibida está incompleta. Se conserva la última versión confirmada.');
+          setLoading(false);
+          return;
+        }
         if (protectFromEmptyOverwrite && isEffectivelyEmpty(incomingRaw)) {
           // Evitar vaciar estado útil por lecturas inconsistentes/transitorias.
           if (!preferRemoteSnapshot && !isEffectivelyEmpty(valueRef.current)) {
@@ -879,7 +939,13 @@ export function useSharedJsonState<T>(
             }
           }
         }
-        acceptIncoming(incomingRaw);
+        acceptIncoming(incomingRaw, data.updated_at);
+      } else if (onConfirmedSnapshot) {
+        if (confirmedRef.current?.key === key && confirmedRef.current.revision) {
+          setSyncError('No se pudo verificar el documento del equipo.');
+        } else {
+          acceptIncoming(fallbackRef.current);
+        }
       } else {
         // En refrescos silenciosos, no pisar estado local con fallback para evitar
         // vaciar temporalmente la UI si hay lecturas inconsistentes.
@@ -951,15 +1017,16 @@ export function useSharedJsonState<T>(
     };
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
     window.addEventListener('focus', onVisibilityOrFocus);
+    if (onConfirmedSnapshot) window.addEventListener('online', onVisibilityOrFocus);
     const unsubscribe = watchSharedJson(key, (revision, payload) => {
       if (!active || (revision && revision === loadedRevision)) return;
       // Versioned documents can safely merge an entire realtime event even
       // during an HTTP outage. Other documents need the authoritative read.
-      if (optimisticConcurrency && mergeIncomingWithLocal && mergeStrategyRef.current
+      if (optimisticConcurrency && (mergeIncomingWithLocal || onConfirmedSnapshot) && mergeStrategyRef.current
+          && (!isCompleteSnapshot || isCompleteSnapshot(payload))
           && revision && payload && typeof payload === 'object'
           && (!protectFromEmptyOverwrite || !isEffectivelyEmpty(payload))) {
-        acceptIncoming(payload as T);
-        loadedRevision = revision;
+        acceptIncoming(payload as T, revision);
         setSyncError(null);
         setLoading(false);
         return;
@@ -972,13 +1039,14 @@ export function useSharedJsonState<T>(
       if (intervalId != null) window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       window.removeEventListener('focus', onVisibilityOrFocus);
+      window.removeEventListener('online', onVisibilityOrFocus);
       if (retryTimerRef.current != null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
       unsubscribe();
     };
-  }, [key, initializeIfMissing, mergeIncomingWithLocal, persist, pollIntervalMs, protectFromEmptyOverwrite, optimisticConcurrency, preferRemoteSnapshot]);
+  }, [key, confirmSnapshot, isCompleteSnapshot, onConfirmedSnapshot, initializeIfMissing, mergeIncomingWithLocal, persist, pollIntervalMs, protectFromEmptyOverwrite, optimisticConcurrency, preferRemoteSnapshot]);
 
   const setSharedValue = useCallback<React.Dispatch<React.SetStateAction<T>>>(
     (updater) => {
@@ -1043,7 +1111,8 @@ export function useSharedJsonState<T>(
             // Realtime/focus reads may have delivered newer remote edits while
             // this save was creating its history and backup. Never roll them back.
             if (!optimisticConcurrency && stored === next) return;
-            const reconciled = optimisticConcurrency ? merge(stored, valueRef.current) : stored;
+            const reconciled = confirmedRef.current?.key === key ? confirmedRef.current.value
+              : optimisticConcurrency ? merge(stored, valueRef.current) : stored;
             if (reconciled === valueRef.current) return;
             valueRef.current = reconciled;
             setValue(reconciled);
@@ -1136,7 +1205,7 @@ export function useSharedJsonState<T>(
     if (!optimisticConcurrency) return;
     const retryPending = () => {
       if (!saveErrorRef.current && writeVersionRef.current > lastPersistedVersionRef.current) return;
-      if (readSharedJsonDrafts<T>(browserDraftStorage(), key).length || safeReadLocal<boolean>(pendingCacheKey)) {
+      if ((onConfirmedSnapshot && saveErrorRef.current) || readSharedJsonDrafts<T>(browserDraftStorage(), key).length || safeReadLocal<boolean>(pendingCacheKey)) {
         setSharedValue(valueRef.current);
       }
     };
@@ -1151,7 +1220,7 @@ export function useSharedJsonState<T>(
       window.removeEventListener('online', retryPending);
       window.removeEventListener('focus', retryPending);
     };
-  }, [optimisticConcurrency, pendingCacheKey, setSharedValue, key]);
+  }, [optimisticConcurrency, pendingCacheKey, setSharedValue, key, onConfirmedSnapshot]);
 
   const flush = useCallback(async () => {
     let queue: Promise<void>;

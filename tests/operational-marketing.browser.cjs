@@ -16,6 +16,32 @@ const put = (key, payload) => records.set(key, {key, payload, updated_at: String
 let revision = 0, fail = false, races = 0;
 let collide = false, releaseWrite, raceCorrection = false;
 const issues = [];
+const reviewSubscribers = new Set();
+let offlineWriter = false, skipControlReads = false, blockInitialRead = false;
+let legacyRead = false;
+
+function reviewSocket(ws) {
+  ws.onMessage(raw => {
+    const message = JSON.parse(String(raw));
+    const [join, ref, topic, event, payload] = Array.isArray(message) ? message
+      : [message.join_ref, message.ref, message.topic, message.event, message.payload];
+    const send = (event, payload) => ws.send(JSON.stringify(Array.isArray(message)
+      ? [join, ref, topic, event, payload] : { join_ref: join, ref, topic, event, payload }));
+    if (event === 'phx_join') {
+      const filters = (payload.config?.postgres_changes || []).map((f,i) => ({...f, id:i+1}));
+      send('phx_reply', {status:'ok', response:{postgres_changes:filters}});
+      for (const f of filters) if (f.table === 'shared_json_state' && f.filter === 'key=eq.' + key) {
+        const notify = record => send('postgres_changes', { ids:[f.id], data:{
+          schema:'public', table:'shared_json_state', type:'UPDATE', columns:[], record,
+          old_record:{}, commit_timestamp:new Date().toISOString(), errors:null,
+        }});
+        reviewSubscribers.add(notify);
+        ws.onClose(() => reviewSubscribers.delete(notify));
+      }
+    } else if (event === 'heartbeat' || event === 'phx_leave') send('phx_reply',{status:'ok',response:{}});
+  });
+}
+
 put(key, { records: [{
   id:'legacy', year:2026, month:12, process:'ventas_salidas', status:'pendiente', reviewed:false,
   updatedAt:'2026-01-01T10:00:00Z', fields:{observaciones:'Texto anterior', ventas_mes_zoho:'4'}, checklist:{}, attachments:{},
@@ -313,6 +339,91 @@ async function testAssemblyDamage(openUser) {
   assert.deepEqual(issues, []);
   console.log('PASS: damage equivalents in assemblies, monthly history, finished lots, edits, report and reload');
 }
+async function testLiveReviews(openUser) {
+  const url = urlFor(2026,12);
+  const [esteban, itzi, thalia] = await Promise.all(['Esteban','Itzi','Thalia'].map(openUser));
+  const viewers = [esteban, itzi, thalia];
+  for (const p of viewers) p.setDefaultTimeout(7500);
+  const badge = page => page.getByText(/^Esteban: (Falta|Revisado|Guardado)$/);
+  const card = page => page.getByRole('button', {name:/7\. Marketing/});
+  const target = page => page.getByLabel('Objetivo de ventas (ud.)');
+  const action = page => page.getByLabel(/Qué acción probaremos/);
+  const check = async (page, reviewed) => {
+    await expect(badge(page)).toHaveText('Esteban: ' + (reviewed ? 'Revisado' : 'Falta'));
+    await expect(card(page)).toContainText('Revisado: ' + (reviewed ? '1' : '0') + '/1');
+  };
+  const old = records.get(key);
+  blockInitialRead = true;
+  await Promise.all(viewers.map(p => p.goto(url)));
+  await expect(card(thalia)).toContainText('Sin verificar');
+  await expect(thalia.getByRole('button',{name:'Marcar revisado',exact:true})).toBeDisabled();
+  await expect(thalia.getByText('No se pudieron cargar los últimos cambios del equipo.',{exact:false})).toBeVisible();
+  blockInitialRead = false;
+  await thalia.getByRole('button',{name:'Comprobar cambios'}).click();
+  await Promise.all(viewers.map(p => check(p,false)));
+  await expect.poll(() => reviewSubscribers.size).toBeGreaterThan(0);
+  await action(itzi).fill('Idea de Itzi sin guardar');
+  await target(esteban).fill('17');
+  offlineWriter = true;
+  await esteban.getByRole('button',{name:'Marcar revisado',exact:true}).click();
+  await expect(esteban.getByRole('button',{name:'Reintentar guardado'})).toBeVisible();
+  assert.equal(records.get(key),old);
+  await check(esteban,false);
+  await expect(esteban.getByText(/Revisión de Esteban pendiente de confirmación/)).toBeVisible();
+  skipControlReads = true;
+  offlineWriter = false;
+  await esteban.getByRole('button',{name:'Reintentar guardado'}).click();
+  await confirmed(esteban);
+  await check(esteban,true);
+  await expect(target(itzi)).toHaveValue('17',{timeout:2500});
+  await check(itzi,true);
+  await expect(action(itzi)).toHaveValue('Idea de Itzi sin guardar');
+  skipControlReads = false;
+  await expect(card(thalia)).toContainText('Revisado: 1/1',{timeout:6500});
+  // A delayed event from before the review must never replace it.
+  for (const notify of reviewSubscribers) notify(old);
+  await save(itzi);
+  await confirmed(itzi);
+  await check(itzi,true);
+  assert.equal(fields().marketingTarget,'17');
+  assert.equal(fields().marketingAction,'Idea de Itzi sin guardar');
+  const withSignature = records.get(key);
+  await expect.poll(() => [...records.keys()].filter(k=>k.startsWith('history-v2:' + key + ':')).length).toBeGreaterThan(1);
+  assert.equal(legacyRead,false);
+  await thalia.getByRole('button',{name:'Ver copias'}).click();
+  await expect(thalia.getByRole('button',{name:'Restaurar copia', exact:true}).first()).toBeVisible();
+  assert.ok(legacyRead);
+  await esteban.getByRole('button',{name:'Quitar completado'}).click();
+  await confirmed(esteban);
+  await expect(card(itzi)).toContainText('Revisado: 0/1');
+  await expect(badge(itzi)).toHaveText('Esteban: Guardado');
+  // Simulate an old ordinary cache on a fourth device, with no pending drafts.
+  const fourth = await openUser('Anabella');
+  await fourth.addInitScript(({key, payload}) => localStorage.setItem('shared_json_state_cache:'+key,JSON.stringify(payload)),
+    {key,payload:withSignature.payload});
+  await fourth.goto(url);
+  await expect(badge(fourth)).toHaveText('Esteban: Guardado');
+  await save(fourth);
+  await confirmed(fourth);
+  await Promise.all(viewers.map(page => expect(card(page)).toContainText('Revisado: 0/1',{timeout:6500})));
+  assert.ok(!records.get(key).payload.records.find(r=>r.process==='sistemas_analytics').participantProgress.esteban.reviewedAt);
+  await target(fourth).fill('37');
+  await fourth.reload();
+  await expect(fourth.getByRole('button',{name:'Recuperar borrador'})).toBeVisible();
+  await expect(target(fourth)).toHaveValue('17');
+  await fourth.getByRole('button',{name:'Recuperar borrador'}).click();
+  await expect(target(fourth)).toHaveValue('37');
+  assert.equal(fields().marketingTarget,'17');
+  await save(fourth);
+  await confirmed(fourth);
+  await expect(target(itzi)).toHaveValue('37');
+  await fourth.reload();
+  await expect(target(fourth)).toHaveValue('37');
+  await expect(fourth.getByRole('button',{name:'Recuperar borrador'})).toHaveCount(0);
+  assert.deepEqual(issues,[]);
+  console.log('PASS: confirmed signatures, live Marketing edits, draft, offline retry, polling, stale cache and removal');
+}
+
 async function testParticipantReviews(openUser) {
   const [esteban, anabela] = await Promise.all(['Esteban', 'Anabella'].map(openUser));
   const url = urlFor(2026, 12).replace('sistemas_analytics', 'entradas_canet');
@@ -870,7 +981,8 @@ async function testCash(openUser) {
       const user = { id: person.id, email: person.email, role: 'authenticated', aud: 'authenticated', app_metadata: { provider: 'email' }, user_metadata: {}, created_at: new Date().toISOString() };
       const token = [{ alg: 'HS256', typ: 'JWT' }, { sub: user.id, exp, role: 'authenticated' }, 'fixture'].map(x => Buffer.from(typeof x === 'string' ? x : JSON.stringify(x)).toString('base64url')).join('.');
       await context.addInitScript(({ key, session }) => localStorage.setItem(key, JSON.stringify(session)), { key: `sb-${host.split('.')[0]}-auth-token`, session: { access_token: token, refresh_token: 'fixture', expires_at: exp, expires_in: 3600, token_type: 'bearer', user } });
-      await context.routeWebSocket('**/*', ws => ws.close());
+      await context.routeWebSocket('**/*', ws =>
+        process.env.TEST_LIVE_REVIEWS && name === 'Itzi' ? reviewSocket(ws) : ws.close());
       await context.route('**/*', async route => {
         const request = route.request(), url = new URL(request.url());
         if (url.origin === origin) return route.continue();
@@ -910,6 +1022,19 @@ async function testCash(openUser) {
           const keys = id.slice(4,-1).split(',');
           return send(keys.filter(k=>records.has(k)).map(k=>({key:k, updated_at:records.get(k).updated_at})));
         }
+        if (method === 'GET' && id?.startsWith('like.history-v2:')) {
+          const slots = [...records.values()].filter(r => r.key.startsWith('history-v2:' + key + ':'));
+          if (url.searchParams.get('select') === 'key,payload') return send(slots.reverse().slice(0,8));
+          return send(slots.map(r => ({key:r.key,updated_at:r.updated_at,version:r.payload.id})));
+        }
+        if (method === 'GET' && id === 'shared_json_state_history:' + key) {
+          legacyRead = true;
+          if (!url.searchParams.get('select')?.startsWith('s0:payload->snapshots->0')) issues.push('Full history read');
+          return send({s0:null});
+        }
+        if (id === key && method === 'GET' && blockInitialRead && name === 'Thalia') return send({message:'Offline'},503);
+        if (id === key && ((offlineWriter && name === 'Esteban' && method === 'PATCH') ||
+            (skipControlReads && name === 'Itzi' && method === 'GET'))) return send({message:'Offline'}, 503);
         if (id === key && fail) return send({message:'Offline'}, 503);
         if (method === 'GET') return send(records.get(id) || null);
         // Force two writes based on the exact same version, regardless of browser speed.
@@ -929,7 +1054,8 @@ async function testCash(openUser) {
         }
         if (method === 'POST' && records.has(id) && !url.searchParams.has('on_conflict')) return send({ code: '23505' }, 409);
         put(id, body.payload);
-        return send([{key:id}]);
+        if (id === key) for (const notify of reviewSubscribers) notify(records.get(key));
+        return send([{key:id,updated_at:records.get(id).updated_at}]);
       });
       const page = await context.newPage();
       page.on('pageerror', error => issues.push(error.message));
@@ -945,10 +1071,11 @@ async function testCash(openUser) {
     if (process.env.TEST_CORRECTIONS) return await testCorrections(openUser);
     if (process.env.TEST_COMPARISON) return await testComparison(openUser);
     if (process.env.TEST_REPORTS) return await testReports(openUser);
-    await testService(openUser);
+    if (!process.env.TEST_LIVE_REVIEWS) await testService(openUser);
     put('inventory_monthly_closures_v1', [{scope:'canet',monthKey:'2026-11',rows:[
       {producto:'AV',lote:'A07',bodega:'CANET',stock:122}, {producto:'SV',lote:'A37',bodega:'CANET',stock:108},
     ]}]);
+    if (process.env.TEST_LIVE_REVIEWS) return await testLiveReviews(openUser);
     for (const name of ['Esteban', 'Heidy']) {
       const page = await openUser(name);
       pages.push(page);

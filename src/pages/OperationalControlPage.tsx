@@ -1,3 +1,4 @@
+import { historySlotPrefix } from '../utils/sharedJsonHistorySlots';
 import { OperationalReportActions } from '../components/OperationalReportActions';
 import { finalProcess, mergeReports, reportFields, reportIsCurrent, type CustomReport, type OperationalReport, type ReportPart, type ReportTable } from '../utils/operationalReports';
 import { OperationalCustomerService } from '../components/OperationalCustomerService';
@@ -6,7 +7,7 @@ import { OperationalMarketing } from '../components/OperationalMarketing';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { stampInventoryFields, mergeInventoryFields } from '../utils/inventoryDailyMerge';
 import { boxFactor, damageBoxCount, damageBoxEquivalent, productKey as traceProductKey, vialCount } from '../utils/traceability';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   AtSign,
@@ -95,6 +96,7 @@ type ParticipantProgress = {
   reviewedAt?: string;
   reviewedBy?: string;
   reviewedByName?: string;
+  reviewRemovedAt?: string;
 };
 
 type MonthClosure = {
@@ -321,6 +323,11 @@ const AUTOMATIC_DATA_TABLE_IDS = new Set([
   'devoluciones_lunaris',
 ]);
 
+function isControlSnapshot(value: unknown): value is OperationalMonthlyState {
+  return Array.isArray((value as OperationalMonthlyState | null)?.records);
+}
+
+const CONTROL_KEY = 'operational_control_monthly_v2';
 const EMPTY_STATE: OperationalMonthlyState = {
   records: [],
   monthClosures: [],
@@ -1301,19 +1308,17 @@ function mergeParticipantProgress(
     const key = label ? progressKey(label) : storedKey;
     const progress = label && label !== stored.label ? { ...stored, label } : stored;
     const current = merged[key];
-    if (!current) {
-      merged[key] = progress;
-      continue;
-    }
+    const lastSave = timestampMs(progress.savedAt) >= timestampMs(current?.savedAt) ? progress : current;
+    const review = timestampMs(progress.reviewedAt) >= timestampMs(current?.reviewedAt) ? progress : current;
+    // Keep an explicit removal so an older browser or draft cannot restore that signature.
+    const removed = timestampMs(progress.reviewRemovedAt) >= timestampMs(current?.reviewRemovedAt)
+      ? progress.reviewRemovedAt : current.reviewRemovedAt;
+    const valid = timestampMs(review.reviewedAt) > timestampMs(removed);
     merged[key] = {
-      ...current,
-      ...progress,
-      savedAt: timestampMs(progress.savedAt) >= timestampMs(current.savedAt) ? progress.savedAt : current.savedAt,
-      savedBy: timestampMs(progress.savedAt) >= timestampMs(current.savedAt) ? progress.savedBy : current.savedBy,
-      savedByName: timestampMs(progress.savedAt) >= timestampMs(current.savedAt) ? progress.savedByName : current.savedByName,
-      reviewedAt: timestampMs(progress.reviewedAt) >= timestampMs(current.reviewedAt) ? progress.reviewedAt : current.reviewedAt,
-      reviewedBy: timestampMs(progress.reviewedAt) >= timestampMs(current.reviewedAt) ? progress.reviewedBy : current.reviewedBy,
-      reviewedByName: timestampMs(progress.reviewedAt) >= timestampMs(current.reviewedAt) ? progress.reviewedByName : current.reviewedByName,
+      ...lastSave, reviewRemovedAt: removed,
+      reviewedAt: valid ? review.reviewedAt : undefined,
+      reviewedBy: valid ? review.reviewedBy : undefined,
+      reviewedByName: valid ? review.reviewedByName : undefined,
     };
   }
   return merged;
@@ -1991,31 +1996,43 @@ export default function OperationalControlPage() {
   const today = new Date();
   const currentUserName = normalize(currentUser?.name || currentUser?.email || '');
   const isAdmin = !!currentUser?.isAdmin || currentUserName.includes('thalia');
+  const [shared, setShared] = useState<{ records: ProcessRecord[]; revision?: string }>();
+  const onConfirmedSnapshot = useCallback((snapshot: OperationalMonthlyState, revision?: string) => {
+    setShared({ records: snapshot.records, revision });
+  }, []);
   const [state, setState, loading, persistence] = useSharedJsonState<OperationalMonthlyState>(
-    'operational_control_monthly_v2',
+    CONTROL_KEY,
     EMPTY_STATE,
     {
       userId: currentUser?.id,
       protectFromEmptyOverwrite: true,
       mergeBeforePersist: true,
-      mergeIncomingWithLocal: true,
+      // Only durable drafts and in-flight writes may overlay the server document.
+      preferRemoteSnapshot: true,
+      mergeIncomingWithLocal: false,
+      onConfirmedSnapshot,
+      isCompleteSnapshot: isControlSnapshot,
       mergeStrategy: mergeOperationalControlState,
       optimisticConcurrency: true,
       initializeIfMissing: false,
-      pollIntervalMs: 8000,
+      pollIntervalMs: 30000,
       enableHistory: true,
+      separateHistoryRows: true,
       maxHistoryEntries: 80,
       isUsefulPayload: hasUsefulOperationalContent,
     },
   );
 
-  const normalizedState = safeState(state);
+  const normalizedState = useMemo(() => safeState(state), [state]);
   const [year, setYear] = useState(today.getFullYear());
   const [month, setMonth] = useState(today.getMonth() + 1);
   const [selectedProcess, setSelectedProcess] = useState<ProcessKey>('inventario_stock');
   const [stockFilters, setStockFilters] = useState(ALL_STOCK);
   useEffect(() => setStockFilters(ALL_STOCK), [selectedProcess, year, month]);
   const records = normalizedState.records;
+  const sharedRecords = shared?.records || [];
+  const sharedRecord = getRecord(sharedRecords, selectedProcess, year, month);
+  const localPending = persistence.status === 'saving' || persistence.status === 'error';
   const closures = normalizedState.monthClosures;
   const monthClosure = getMonthClosure(closures, year, month);
   const isMonthClosed = !!monthClosure?.closed;
@@ -2044,11 +2061,36 @@ export default function OperationalControlPage() {
   const draftStatus = statusEdit || currentRecord?.status || 'pendiente';
   const draftReviewed = !!currentRecord?.reviewed;
   const hasDraft = !!(Object.keys(edits).length || Object.keys(checkEdits).length || Object.keys(attachmentEdits).length || statusEdit);
+  useEffect(() => {
+    if (!hasDraft && !localPending) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasDraft, localPending]);
+  const draftKey = 'control:typing:' + currentUser?.id + ':' + getRecordKey(selectedProcess, year, month);
+  const [typingCopy, setTypingCopy] = useState<{ key: string; available: boolean; failed?: boolean }>();
+  const canLeaveSection = () => !hasDraft || window.confirm(
+    typingCopy?.failed ? 'No hay copia local. ¿Descartar los cambios sin guardar?' :
+    'Los cambios sin guardar se quedarán en esta pestaña. ¿Continuar sin compartirlos?'
+  );
+  const selectSection = (next: ProcessKey) => {
+    if (next !== selectedProcess && canLeaveSection()) setSelectedProcess(next);
+  };
   const [noteText, setNoteText] = useState('');
   const [noteAssigneeIds, setNoteAssigneeIds] = useState<string[]>([]);
   const [creatingNoteTask, setCreatingNoteTask] = useState(false);
   const [focusActiveCard, setFocusActiveCard] = useState(false);
   const [historySnapshots, setHistorySnapshots] = useState<OperationalHistorySnapshot[]>([]);
+  const historyCards = useMemo(() => historySnapshots.slice(0, 8).map(snapshot => {
+    const payload = safeState(snapshot.payload);
+    return {
+      snapshot, payload, stats: stateContentStats(payload, year, month),
+      currentMonthRecords: payload.records.filter(record => record.year === year && record.month === month),
+    };
+  }), [historySnapshots, year, month]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -2058,14 +2100,15 @@ export default function OperationalControlPage() {
   const stockLoading = loadingCanet || loadingHuarte || loadingCloses || loadingLots || loadingTypes;
   const stockError = canetSync.lastError || huarteSync.lastError || closesSync.syncError || lotsSync.syncError || typesSync.syncError;
   const stockUnavailable = stockLoading || !!stockError;
-  const canEditActiveProcess = !loading && !(selectedProcess === 'inventario_stock' && stockUnavailable) && canUserEditProcess(activeDefinition, currentUserName, isAdmin);
+  const hasTypingCopy = typingCopy?.key === draftKey && typingCopy.available;
+  const canEditActiveProcess = !hasTypingCopy && !!shared && !loading && !(selectedProcess === 'inventario_stock' && stockUnavailable) && canUserEditProcess(activeDefinition, currentUserName, isAdmin);
   const recordsForMonth = useMemo(
     () => PROCESS_ORDER.map((process) => getRecord(records, process, year, month)).filter(Boolean) as ProcessRecord[],
     [records, year, month],
   );
   const statusCounts = PROCESS_ORDER.reduce<Record<StatusKey, number>>(
     (acc, process) => {
-      const record = getRecord(records, process, year, month);
+      const record = getRecord(sharedRecords, process, year, month);
       const definition = PROCESS_DEFINITIONS[process];
       acc[effectiveProcessStatus(record, definition)] += 1;
       return acc;
@@ -2087,7 +2130,7 @@ export default function OperationalControlPage() {
     || (needsStock && stockUnavailable)
     || (['entradas_canet', 'ensamblajes', 'atencion_cliente'].includes(selectedProcess) && (loadingTrace || traceSync.syncError))
     || (selectedProcess === 'ensamblajes' && (loadingDamages || damagesSync.syncError || loadingFinals || finalsSync.syncError));
-  const reportBlock = !reportsEnabled ? 'Periodo anterior' : isFinal && !isAdmin ? 'Solo administración puede generar el informe final.'
+  const reportBlock = hasTypingCopy ? 'Revisa el borrador de esta tarjeta.' : !reportsEnabled ? 'Periodo anterior' : isFinal && !isAdmin ? 'Solo administración puede generar el informe final.'
     : persistence.status === 'saving' ? 'Esperando el guardado…'
     : persistence.status === 'error' || persistence.syncError ? 'Confirma la sincronización antes de generar el informe.'
     : sourcesUnavailable ? 'Esperando los datos de la tarjeta. Si hay un error, vuelve a cargar la página.'
@@ -2674,7 +2717,46 @@ export default function OperationalControlPage() {
     setDraftAttachments({});
     setDraftStatus(undefined);
   };
-  useEffect(clearDraft, [selectedProcess, year, month]);
+  // Session storage is scoped to this tab, person and card. A typing copy is
+  // never published or silently overlaid on another person's confirmed edits.
+  useEffect(() => {
+    clearDraft();
+    try {
+      setTypingCopy({ key: draftKey, available: !!sessionStorage.getItem(draftKey) });
+    } catch {
+      setTypingCopy({ key: draftKey, available: false, failed: true });
+    }
+  }, [draftKey]);
+
+  useEffect(() => {
+    if (!hasDraft || draftKey !== typingCopy?.key || typingCopy.available) return;
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        edits, overrides: [...overrideEdits], checkEdits, attachmentEdits, statusEdit,
+      }));
+    } catch {
+      setTypingCopy({ key: draftKey, available: false, failed: true });
+    }
+  }, [hasDraft, draftKey, typingCopy?.key, typingCopy?.available, edits, overrideEdits, checkEdits, attachmentEdits, statusEdit]);
+
+  const discardTypingCopy = () => {
+    try { sessionStorage.removeItem(draftKey); } catch { /* The shared draft is independent. */ }
+    setTypingCopy({ key: draftKey, available: false });
+  };
+  const recoverTypingCopy = () => {
+    try {
+      const copy = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
+      if (!copy?.edits) throw new Error();
+      setDraftFields(copy.edits);
+      setDraftManualOverrideKeys(new Set(copy.overrides || []));
+      setDraftChecklist(copy.checkEdits || {});
+      setDraftAttachments(copy.attachmentEdits || {});
+      setDraftStatus(copy.statusEdit);
+      setTypingCopy({ key: draftKey, available: false });
+    } catch {
+      window.alert('No se pudo leer el borrador de esta pestaña.');
+    }
+  };
 
   const confirmSave = (message: string) => {
     // SharedSaveStatus offers a retry if the server doesn't acknowledge this write.
@@ -3046,6 +3128,7 @@ export default function OperationalControlPage() {
         ],
       };
     });
+    discardTypingCopy();
     clearDraft();
     if (generate) confirmSave(isFinal ? 'Informe final guardado en Informes.' : 'Informe guardado en Cierre común.');
     else if (markReviewed) confirmSave(reportsEnabled && !isFinal ? 'Revisión guardada. Falta generar el informe.' : 'Sección marcada como revisada.');
@@ -3062,7 +3145,7 @@ export default function OperationalControlPage() {
       const participantProgress = Object.fromEntries(
         Object.entries(existing?.participantProgress || {}).map(([key, progress]) => {
           const { reviewedAt, reviewedBy, reviewedByName, ...rest } = progress;
-          return [key, rest];
+          return [key, reviewedAt ? { ...rest, reviewRemovedAt: now } : rest];
         }),
       );
       const nextRecord: ProcessRecord = {
@@ -3184,23 +3267,39 @@ export default function OperationalControlPage() {
     if (!isAdmin) return;
     setHistoryLoading(true);
     setHistoryError('');
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const { data, error } = await supabase
-        .from('shared_json_state')
-        .select('payload')
-        .eq('key', sharedJsonHistoryKeyFor('operational_control_monthly_v2'))
-        .maybeSingle();
-      if (error) throw error;
-      const snapshots = Array.isArray(data?.payload?.snapshots)
-        ? (data.payload.snapshots as OperationalHistorySnapshot[])
-        : [];
-      const { data: backupData, error: backupError } = await supabase
-        .from('shared_json_state')
-        .select('payload')
-        .eq('key', 'shared_json_state_backup_non_empty:operational_control_monthly_v2')
-        .maybeSingle();
-      if (backupError) throw backupError;
-      const backupPayload = safeState(backupData?.payload as OperationalMonthlyState | undefined);
+      const prefix = historySlotPrefix(CONTROL_KEY);
+      const [recent, backup] = await Promise.all([
+        supabase.from('shared_json_state').select('key,payload').like('key', prefix + '%')
+          .order('updated_at', { ascending: false }).limit(8).abortSignal(controller.signal),
+        supabase.from('shared_json_state').select('payload')
+          .eq('key', 'shared_json_state_backup_non_empty:' + CONTROL_KEY).abortSignal(controller.signal).maybeSingle(),
+      ]);
+      let incomplete = !!recent.error || !!backup.error;
+      const snapshots: OperationalHistorySnapshot[] = (recent.data || [])
+        .filter(row => row.key.startsWith(prefix)).map(row => row.payload);
+      const backupPayload = safeState(backup.data?.payload);
+      if (snapshots.length < 8 && !controller.signal.aborted) {
+        // Old clients wrote all 80 snapshots into one JSON object. Select only
+        // the missing entries, without rewriting that historical document.
+        const selection = Array.from({ length: 8 - snapshots.length }, (_, i) => 's' + i + ':payload->snapshots->' + i).join(',');
+        const legacy = await supabase.from('shared_json_state').select(selection)
+          .eq('key', sharedJsonHistoryKeyFor(CONTROL_KEY)).abortSignal(controller.signal).maybeSingle();
+        if (legacy.error) incomplete = true;
+        else {
+          for (const entry of Object.values(legacy.data || {}) as unknown[]) {
+            if (entry && typeof entry === 'object' && 'payload' in entry && isControlSnapshot(entry.payload)) {
+              snapshots.push(entry as OperationalHistorySnapshot);
+            }
+          }
+        }
+      }
+      if (incomplete || controller.signal.aborted) {
+        setHistoryError('No se pudieron consultar todas las copias. Puedes reintentarlo sin recargar la página.');
+        if (!snapshots.some(Boolean) && !backupPayload.records.length) return;
+      }
       const backupUpdatedAt = [
         ...backupPayload.records.map((record) => record.updatedAt),
         ...backupPayload.monthClosures.map((closure) => closure.closedAt || closure.reopenedAt || ''),
@@ -3235,6 +3334,7 @@ export default function OperationalControlPage() {
       console.error('[operational_control] history load failed:', error);
       setHistoryError('No se pudo cargar el historial de seguridad.');
     } finally {
+      window.clearTimeout(timeout);
       setHistoryLoading(false);
     }
   };
@@ -3318,14 +3418,14 @@ export default function OperationalControlPage() {
   };
 
   const ActiveIcon = activeDefinition.icon;
-  const activeDisplayStatus = currentRecord
-    ? effectiveProcessStatus({ ...currentRecord, status: draftStatus }, activeDefinition)
-    : draftStatus;
+  const activeDisplayStatus = effectiveProcessStatus(sharedRecord, activeDefinition);
   const activeStatusMeta = STATUS_META[activeDisplayStatus];
-  const activeProgress = progressForLabels(currentRecord, activeDefinition);
+  const activeProgress = progressForLabels(sharedRecord, activeDefinition);
+  const pendingReviews = localPending ? progressForLabels(currentRecord, activeDefinition)
+    .filter((p, index) => p.reviewedAt && p.reviewedAt !== activeProgress[index].reviewedAt) : [];
   const activeReviewedCount = activeProgress.filter((item) => !!item.reviewedAt).length;
   const activeSavedCount = activeProgress.filter((item) => !!item.savedAt).length;
-  const activeHasReview = !!currentRecord?.reviewed || draftReviewed || activeReviewedCount > 0;
+  const activeHasReview = !!sharedRecord?.reviewed || activeReviewedCount > 0;
 
   return (
     <main className="min-h-screen bg-[#f7f3ec] px-4 py-5 text-slate-900 sm:px-6 lg:px-8">
@@ -3344,7 +3444,7 @@ export default function OperationalControlPage() {
                 <span className="text-xs font-black uppercase tracking-[0.16em] text-slate-500">Mes</span>
                 <select
                   value={month}
-                  onChange={(event) => setMonth(Number(event.target.value))}
+                  onChange={(event) => { if (canLeaveSection()) setMonth(Number(event.target.value)); }}
                   className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm font-bold capitalize"
                 >
                   {MONTHS.map((item) => (
@@ -3356,7 +3456,7 @@ export default function OperationalControlPage() {
                 <span className="text-xs font-black uppercase tracking-[0.16em] text-slate-500">Año</span>
                 <select
                   value={year}
-                  onChange={(event) => setYear(Number(event.target.value))}
+                  onChange={(event) => { if (canLeaveSection()) setYear(Number(event.target.value)); }}
                   className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm font-bold"
                 >
                   {[today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1].map((item) => (
@@ -3364,8 +3464,8 @@ export default function OperationalControlPage() {
                   ))}
                 </select>
               </label>
-              {loading && <span className="rounded-full bg-slate-100 px-3 py-2 text-xs font-bold text-slate-500">Sincronizando...</span>}
-              {isMonthClosed ? (
+
+              {!shared ? <span className="text-sm font-bold text-slate-500">Mes sin verificar</span> : isMonthClosed ? (
                 <span className="inline-flex items-center gap-2 rounded-full bg-slate-900 px-3 py-2 text-xs font-black text-white">
                   <Lock size={14} />
                   Mes cerrado
@@ -3375,6 +3475,17 @@ export default function OperationalControlPage() {
               )}
             </div>
           </div>
+          <div className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-bold ${localPending || persistence.syncError ? 'bg-amber-50 text-amber-900' : 'bg-teal-50 text-teal-900'}`}>
+            <span role="status">
+              {persistence.status === 'error' ? 'Guardado sin confirmar. El equipo aún puede ver la versión anterior.'
+                : persistence.status === 'saving' ? 'Guardando… Las revisiones se cuentan al confirmarse.'
+                : persistence.syncError ? 'Sin conexión con el control. Los datos pueden estar desactualizados.'
+                : !shared ? 'Consultando el control del equipo…'
+                : 'Revisiones confirmadas por el servidor'}
+              {shared?.revision?.includes('T') && !Number.isNaN(Date.parse(shared.revision)) && ' · Último cambio compartido ' + new Date(shared.revision).toLocaleString('es-ES', {dateStyle:'short', timeStyle:'medium', timeZone:'Europe/Madrid'}) + ' (Madrid)'}
+            </span>
+            <button type="button" className="font-black underline" onClick={persistence.refresh}>Comprobar cambios</button>
+          </div>
         </section>
 
         {isAdmin && (
@@ -3383,7 +3494,7 @@ export default function OperationalControlPage() {
               <div>
                 <p className="text-xs font-black uppercase tracking-[0.16em] text-amber-700">Historial de seguridad</p>
                 <p className="mt-1 text-sm font-semibold text-amber-900">
-                  Copias automáticas del control operativo para recuperar información si una sincronización vacía pisa la vista actual.
+                  Consulta las últimas copias guardadas. Abrir el historial no cambia los datos del equipo.
                 </p>
               </div>
               <button
@@ -3397,17 +3508,14 @@ export default function OperationalControlPage() {
               </button>
             </div>
             {historyError && <p className="mt-3 text-sm font-bold text-red-700">{historyError}</p>}
-            {historyLoaded && historySnapshots.length === 0 && (
+            {historyLoaded && !historyError && historySnapshots.length === 0 && (
               <p className="mt-3 rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm font-bold text-amber-800">
                 Todavía no hay copias históricas guardadas. Las próximas ediciones quedarán versionadas aquí.
               </p>
             )}
             {historySnapshots.length > 0 && (
               <div className="mt-3 grid gap-2 lg:grid-cols-2 xl:grid-cols-4">
-                {historySnapshots.slice(0, 8).map((snapshot) => {
-                  const payload = safeState(snapshot.payload);
-                  const currentMonthRecords = payload.records.filter((record) => record.year === year && record.month === month);
-                  const stats = stateContentStats(payload, year, month);
+                {historyCards.map(({snapshot, payload, currentMonthRecords, stats}) => {
                   const label = snapshot.source === 'backup_non_empty'
                     ? 'Última copia válida'
                     : snapshot.source === 'before_remote'
@@ -3426,7 +3534,7 @@ export default function OperationalControlPage() {
                       <button
                         type="button"
                         onClick={() => restoreHistorySnapshot(snapshot)}
-                        disabled={!stats.useful}
+                        disabled={!stats.useful || !shared || localPending || hasDraft || hasTypingCopy || !!persistence.syncError}
                         className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-xs font-black text-white transition hover:bg-amber-600 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700"
                       >
                         <RotateCcw size={14} />
@@ -3443,7 +3551,7 @@ export default function OperationalControlPage() {
         <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5 min-[1800px]:grid-cols-10">
           {PROCESS_ORDER.map((process) => {
             const definition = PROCESS_DEFINITIONS[process];
-            const record = getRecord(records, process, year, month);
+            const record = getRecord(sharedRecords, process, year, month);
             const status = effectiveProcessStatus(record, definition);
             const meta = STATUS_META[status];
             const Icon = definition.icon;
@@ -3453,7 +3561,7 @@ export default function OperationalControlPage() {
             return (
               <button
                 key={process}
-                onClick={() => setSelectedProcess(process)}
+                onClick={() => selectSection(process)}
                 className={`rounded-xl border bg-white p-3 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
                   selectedProcess === process ? `${definition.color.border} ${definition.color.soft}` : meta.border
                 }`}
@@ -3469,11 +3577,11 @@ export default function OperationalControlPage() {
                 </p>
                 <p className="mt-1 min-h-[2rem] text-sm font-black leading-tight text-slate-950">{definition.title}</p>
                 <p className="mt-1 text-xs font-semibold text-slate-500">{definition.responsible}</p>
-                <span className={`mt-3 inline-flex rounded-full px-2 py-1 text-[11px] font-black uppercase ${meta.badge}`}>{meta.label}</span>
+                <span className={`mt-3 inline-flex rounded-full px-2 py-1 text-[11px] font-black uppercase ${meta.badge}`}>{shared ? meta.label : 'Sin verificar'}</span>
                 <p className="mt-2 text-[11px] font-black text-slate-500">
-                  Revisado: {reviewedCount}/{progress.length}
+                  Revisado: {shared ? reviewedCount : '—'}/{progress.length}
                 </p>
-                <p className="mt-2 text-[11px] font-semibold text-slate-500">{formatDateTime(record?.updatedAt)}</p>
+                <p className="mt-2 text-[11px] font-semibold text-slate-500">{shared ? formatDateTime(record?.updatedAt) : 'Esperando datos'}</p>
                 {!canEdit && <p className="mt-1 text-[11px] font-bold text-slate-400">Solo lectura para tu usuario</p>}
               </button>
             );
@@ -3501,7 +3609,7 @@ export default function OperationalControlPage() {
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className={`rounded-full px-3 py-1.5 text-xs font-black uppercase ${activeStatusMeta.badge}`}>{activeStatusMeta.label}</span>
+                    <span className={`rounded-full px-3 py-1.5 text-xs font-black uppercase ${activeStatusMeta.badge}`}>{shared ? activeStatusMeta.label : 'Sin verificar'}</span>
                     {!hasCustomPanel && <button
                       type="button"
                       onClick={reloadSuggestedValues}
@@ -3546,7 +3654,7 @@ export default function OperationalControlPage() {
                   <p>Responsable: <span className="text-slate-950">{activeDefinition.responsible}</span></p>
                   {activeDefinition.warehouse && <p>Bodega: <span className="text-slate-950">{activeDefinition.warehouse}</span></p>}
                   {activeDefinition.accounting && <p>Contabilidad: <span className="text-slate-950">{activeDefinition.accounting}</span></p>}
-                  <p>Guardado/revisión: <span className="text-slate-950">{activeSavedCount}/{activeProgress.length} · {activeReviewedCount}/{activeProgress.length}</span></p>
+                  <p>Guardado/revisión: <span className="text-slate-950">{shared ? activeSavedCount : '—'}/{activeProgress.length} · {shared ? activeReviewedCount : '—'}/{activeProgress.length}</span></p>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   {activeProgress.map((item) => {
@@ -3555,7 +3663,7 @@ export default function OperationalControlPage() {
                       : item.savedAt
                         ? 'border-amber-200 bg-amber-50 text-amber-800'
                         : 'border-slate-200 bg-white text-slate-500';
-                    const label = item.reviewedAt ? 'Revisado' : item.savedAt ? 'Guardado' : 'Falta';
+                    const label = !shared ? 'Sin verificar' : item.reviewedAt ? 'Revisado' : item.savedAt ? 'Guardado' : 'Falta';
                     return (
                       <span key={progressKey(item.label)} className={`rounded-full border px-3 py-1 text-xs font-black ${tone}`}>
                         {item.label}: {label}
@@ -3564,8 +3672,23 @@ export default function OperationalControlPage() {
                   })}
                 </div>
                 <div className="mt-3">
+                  {hasTypingCopy && (
+                    <div className="mb-2 flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 p-3 text-sm font-bold text-amber-950">
+                      <span>Hay un borrador sin compartir de esta tarjeta en tu pestaña. Revísalo antes de guardar.</span>
+                      <button type="button" className="underline" onClick={recoverTypingCopy}>Recuperar borrador</button>
+                      <button type="button" className="underline" onClick={() => {
+                        if (window.confirm('¿Descartar este borrador? Se conservará lo guardado por el equipo.')) discardTypingCopy();
+                      }}>Descartar borrador</button>
+                    </div>
+                  )}
+                  {typingCopy?.failed && hasDraft && <p role="alert">No se pudo copiar el borrador. Mantén abierta esta pestaña.</p>}
+                  {pendingReviews.map(p => (
+                    <p key={p.label} role="status" className="mb-2 rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-900">
+                      Revisión de {p.label} pendiente de confirmación
+                    </p>
+                  ))}
                   {hasDraft && <p className="rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-900">Cambios sin guardar. Pulsa «Guardar sección» antes de cambiar de sección o mes.</p>}
-                  {(!hasDraft || persistence.status === 'error' || persistence.syncError) &&
+                  {((!hasDraft && !hasTypingCopy) || localPending || persistence.syncError) &&
                     <SharedSaveStatus persistence={persistence} idleMessage="Pulsa «Guardar sección» para compartir tus cambios con el equipo." />}
                 </div>
                 {activeProgress.length > 1 && activeReviewedCount === activeProgress.length && (
@@ -3748,7 +3871,7 @@ export default function OperationalControlPage() {
 
                 {selectedProcess === 'cierre_comun' && (
                   <section className="rounded-xl border border-cyan-200 bg-cyan-50 p-3 text-sm font-bold text-cyan-950">
-                    <button type="button" className="font-black underline" onClick={() => setSelectedProcess('atencion_cliente')}>
+                    <button type="button" className="font-black underline" onClick={() => selectSection('atencion_cliente')}>
                       9. Atención al cliente
                     </button>
                     <p className="mt-1">Sin solucionar · {incidents.filter(item => !item.solved).length} · Propuestas por revisar · {incidents.filter(item => item.needsReview).length}</p>
@@ -3784,7 +3907,7 @@ export default function OperationalControlPage() {
                           <button
                             key={record.id}
                             type="button"
-                            onClick={() => setSelectedProcess(record.process)}
+                            onClick={() => selectSection(record.process)}
                             className="rounded-xl border border-red-100 bg-white px-3 py-2 text-left text-sm font-bold text-slate-800 hover:bg-red-50"
                           >
                             {definition.title}
@@ -4283,7 +4406,7 @@ export default function OperationalControlPage() {
                         <button
                           type="button"
                           onClick={closeMonth}
-                          disabled={!isAdmin}
+                          disabled={!isAdmin || !shared || localPending || hasDraft || hasTypingCopy || !!persistence.syncError}
                           className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-sm font-black text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700"
                         >
                           <Lock size={17} />
@@ -4309,7 +4432,7 @@ export default function OperationalControlPage() {
                         <span className={`h-3 w-3 rounded-full ${meta.dot}`} />
                         <span className="text-xs font-black uppercase text-slate-500">{meta.label}</span>
                       </div>
-                      <p className="mt-2 text-2xl font-black text-slate-950">{statusCounts[status]}</p>
+                      <p className="mt-2 text-2xl font-black text-slate-950">{shared ? statusCounts[status] : '—'}</p>
                     </div>
                   );
                 })}
@@ -4328,7 +4451,7 @@ export default function OperationalControlPage() {
                   openIncidents.map((record) => (
                     <button
                       key={record.id}
-                      onClick={() => setSelectedProcess(record.process)}
+                      onClick={() => selectSection(record.process)}
                       className="w-full rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-left text-sm font-bold text-red-700"
                     >
                       {PROCESS_DEFINITIONS[record.process].title}
