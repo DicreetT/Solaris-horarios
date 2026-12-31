@@ -118,12 +118,14 @@ const issues = [];
       await button(kind === 'origen' ? 'Registrar daño de producción' : 'Registrar daño de envío').click();
       await expect(page.getByRole('combobox', { name: /Origen/ })).toHaveValue(kind);
       await page.getByLabel('Viales dañados').fill(quantity);
+      await expect(page.getByText('Equivalencia en cajas · ' + quantity + ' cajas', { exact: true })).toBeVisible();
       await page.getByLabel('Comentario', { exact: true }).fill(comment);
       await button('Guardar daño').click();
       await expect.poll(() => damages()?.some(d => d.kind === kind && d.quantity === +quantity && d.comment === comment)).toBe(true);
     }
     // A failed correction must remain recoverable after reload, without duplicating either incident.
     await page.getByText('Historial de dañados · 2').click();
+    await expect(page.getByText('Producción · 15 viales = 15 cajas', { exact: true })).toBeVisible();
     await page.getByText('Viales vacíos', { exact: true }).locator('..').getByRole('button', { name: 'Editar daño' }).click();
     await page.locator('form textarea').filter({ visible: true }).fill('Verificado en producción');
     failedKey = 'albaranes_state_v1';
@@ -248,14 +250,31 @@ const issues = [];
     await expect(metric('Stock vendible actual')).toHaveText('755 cajas');
     for (const kind of ['producción', 'envío']) {
       await button('Registrar daño de ' + kind).click();
+      await page.getByLabel('Viales dañados').fill('35');
+      await expect(page.getByText('Equivalencia en cajas · 1,75 cajas (1 caja + 15 viales)')).toBeVisible();
       await page.getByLabel('Viales dañados').fill('15');
+      await expect(page.getByText('Equivalencia en cajas · 0,75 cajas')).toBeVisible();
       await button('Guardar daño').click();
+      await expect(metric('Daños de ' + kind)).toHaveText('15 viales = 0,75 cajas');
       await expect(metric('Viales aprovechables')).toHaveText('121.528 viales');
       await expect(metric('Cajas aprovechables')).toHaveText('6076 cajas + 8 viales sueltos');
       await expect(metric('Pendientes de montar')).toHaveText('1336 cajas');
       await expect(metric('Cajas útiles del lote')).toHaveText(kind === 'producción' ? '4740 cajas' : '4739 cajas');
       await expect(metric('Stock vendible actual')).toHaveText('755 cajas');
     }
+    await expect(page.getByText('Total de daños del lote · 30 viales = 1,5 cajas')).toBeVisible();
+    await page.getByText(/Informes mensuales de albaranes/).click();
+    const monthly = page.getByText('Historial de dañados del mes', {exact:true}).locator('../..');
+    const excel = page.waitForEvent('download');
+    await monthly.getByRole('button', {name:'Excel'}).click();
+    const XLSX = require('xlsx');
+    const workbook = XLSX.readFile(await (await excel).path());
+    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], {header:1});
+    assert.ok(rows.some(row => row[6] === 'Cajas equivalentes'));
+    assert.equal(rows.filter(row => row[5] === 15 && row[6] === 0.75).length, 2);
+    const pdf = page.waitForEvent('download');
+    await monthly.getByRole('button', {name:'PDF'}).click();
+    assert.match((await pdf).suggestedFilename(), /^historial-danados-lunaris-.*\.pdf$/);
     if (process.env.SUMMARY_SCREENSHOT) {
       await page.getByRole('region', { name: 'Recepción del proveedor' }).locator('..').screenshot({ path: process.env.SUMMARY_SCREENSHOT });
     }

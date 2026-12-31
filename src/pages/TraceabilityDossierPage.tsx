@@ -32,7 +32,7 @@ import { MonthlyLotReports } from './AlbaranesPage';
 import { TraceabilityLotControl } from '../components/TraceabilityLotControl';
 import { useAlbaranes } from '../hooks/useAlbaranes';
 import { useTraceabilityStock } from '../hooks/useTraceabilityStock';
-import { boxFactor, canetLots, finishedBoxes, isArchived, linkedDocuments, lotFromTitle, masterDate, masterLotKey, productKey, vialCount } from '../utils/traceability';
+import { boxFactor, canetLots, damageBoxEquivalent, finishedBoxes, isArchived, linkedDocuments, lotFromTitle, masterDate, masterLotKey, productKey, vialCount } from '../utils/traceability';
 import canetSeed from '../data/inventory_seed.json';
 
 type GenericRow = Record<string, any>;
@@ -856,7 +856,7 @@ export default function TraceabilityDossierPage() {
     const closure = closures.find(entry => entry.id === id);
     const archived = isArchived(archiveFor(lot));
     const exhausted = row?.estado === 'AGOTADO';
-    const factor = lotProductMetaFor(lot.productName)?.vialsPerBox || 0;
+    const factor = boxFactor(lot.productName, lotProductMetaFor(lot.productName)?.vialsPerBox);
     const quantity = lot.deliveryNoteQuantity || lot.quantity;
     const assembled = stock.movements?.reduce((sum, movement) => masterLotKey(movement.producto, movement.lote) === id
       ? sum + finishedBoxes(movement, factor) : sum, 0);
@@ -2025,10 +2025,11 @@ export default function TraceabilityDossierPage() {
     const linked = documents.get(keyOf(lot)) || [];
     const history = linked.flatMap(document => document.damageHistory);
     if (history.length) {
+      const factor = boxFactor(lot.productName);
       autoTable(doc, {
-        head: [['Fecha', 'Tipo de daño', 'Viales', 'Comentario', 'Registrado por']],
+        head: [['Fecha', 'Tipo de daño', 'Viales', 'Equivalencia', 'Comentario', 'Registrado por']],
         body: history.map(entry => [new Date(entry.createdAt).toLocaleDateString('es-ES'),
-          entry.kind === 'envio' ? 'Envío' : 'Producción', entry.quantity, entry.comment, entry.createdBy]),
+          entry.kind === 'envio' ? 'Envío' : 'Producción', entry.quantity, damageBoxEquivalent(entry.quantity, factor) || '—', entry.comment, entry.createdBy]),
         styles: { fontSize: 8, cellPadding: 5 },
       });
     }

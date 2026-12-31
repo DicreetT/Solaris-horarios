@@ -114,6 +114,133 @@ async function testService(openUser) {
   races = 0;
   console.log('PASS: Itzi, concurrent incidents, product and lot, delivery counts, common close and cross-month review');
 }
+async function testAssemblyDamage(openUser) {
+  const date = '2026-12-10';
+  const lots = [{producto:'SV', lote:'2606A37'}, {producto:'AV', lote:'2606A07'}];
+  put('inventory_canet_lotes_v1', lots);
+  put('inventory_canet_lot_finalizations_v1', [{
+    ...lots[0], id:'done', ensamblaje_finalizado:'SI', cajas_buenas:10, updatedAt:date,
+  }]);
+  movements.push({...lots[0], inventory_id:'canet', id:100, fecha:date, bodega:'CANET', cantidad:10,
+    cantidad_signed:10, tipo_movimiento:'ensamblaje_esp', afecta_stock:'SI'});
+  put('albaranes_state_v1', {products: lots.map(({producto, lote}) => ({
+    id:producto, name:producto, tags:[{id:lote, documents:[{
+      title:lote, traceLotKey:producto + '|' + lote, id:'doc-' + lote,
+      damageHistory: ['origen', 'envio'].map((kind,i) => ({
+        id:producto + kind, kind, quantity:i ? 5 : 30, createdAt:date, createdBy:'Anabella',
+      })),
+    }]}],
+  }))});
+  const source = JSON.stringify(records.get('albaranes_state_v1'));
+  const page = await openUser('Anabella');
+  await page.goto(urlFor(2026, 12).replace('sistemas_analytics', 'ensamblajes'));
+  const section = title => page.getByRole('heading', {name:title, exact:true}).locator('xpath=ancestor::section[1]');
+  const history = section('Historial de dañados Lunaris por lote');
+  const finished = section('Ensamblajes finalizados');
+  const assembly = section('Ensamblajes por producto y lote');
+  const result = (area, text) => expect(area.getByText(text, {exact:true})).toBeVisible();
+  const total = '1,75 cajas (1 caja + 15 viales)';
+  for (const area of [assembly, history, finished]) await result(area, total);
+  await result(history, '35 cajas');
+  await result(history, '0,25 cajas');
+  const finishedCell = async label => finished.locator('tbody td').nth(
+    await finished.getByText(label, {exact:true}).evaluate(th => th.cellIndex));
+  const received = (await finishedCell('Cantidad albarán (viales/unid.)')).getByRole('textbox');
+  const difference = (await finishedCell('Diferencia albarán vs cierre Lunaris')).locator('div');
+  const zoho = (await finishedCell('Cantidad final según Zoho')).getByRole('textbox');
+  await zoho.fill('10');
+  await expect(difference).toHaveText('—');
+  await expect(difference).not.toHaveClass(/red-|emerald-/);
+  // 10 good boxes, 30 production losses. The 5 shipping losses are not assembly losses.
+  for (const [vials, delta, color] of [['231', '0,05', 'red'], ['230', '0', 'emerald'], ['210', '-1', 'red']]) {
+    await received.fill(vials);
+    await expect(difference).toHaveText(delta);
+    await expect(difference).toHaveClass(new RegExp('text-' + color + '-'));
+  }
+  const solar = history.locator('tbody tr').filter({has:page.locator('option[value="SV"]:checked')});
+  await solar.getByRole('textbox').first().fill('15');
+  await result(solar, '0,75 cajas');
+  await expect(solar.getByRole('textbox').nth(1)).toHaveValue('0,75');
+  await expect(solar.locator('output').last()).toHaveText('1 caja');
+  await page.getByRole('button', {name:'Generar informe', exact:true}).click();
+  await confirmed(page);
+  const report = records.get(key).payload.reports.find(r => r.process === 'ensamblajes');
+  assert.ok(JSON.stringify(report).includes('15 viales = 0,75 cajas'));
+  assert.ok(JSON.stringify(report).includes('35 viales = 35 cajas'));
+  assert.equal(JSON.stringify(records.get('albaranes_state_v1')), source);
+  await page.reload();
+  await result(history, '0,75 cajas');
+  await expect(difference).toHaveText('-1');
+  await expect(difference).toHaveClass(/text-red-/);
+  assert.deepEqual(issues, []);
+  console.log('PASS: damage equivalents in assemblies, monthly history, finished lots, edits, report and reload');
+}
+async function testParticipantReviews(openUser) {
+  const [esteban, anabela] = await Promise.all(['Esteban', 'Anabella'].map(openUser));
+  const url = urlFor(2026, 12).replace('sistemas_analytics', 'entradas_canet');
+  const card = () => records.get(key).payload.records.find(r => r.month === 12 && r.process === 'entradas_canet');
+  const review = page => page.getByRole('button', { name: 'Marcar revisado', exact: true }).click();
+  const badge = (page, label) => expect(page.getByText(label, { exact: true })).toBeVisible();
+  await esteban.goto(url);
+  await review(esteban);
+  await confirmed(esteban);
+  await anabela.goto(url);
+  await badge(anabela, 'Esteban: Revisado');
+  await review(anabela);
+  await confirmed(anabela);
+  assert.ok(Object.values(card().participantProgress).some(p => p.reviewedByName === 'Anabella' && p.reviewedAt));
+  await anabela.reload();
+  await badge(anabela, 'Anabela: Revisado');
+  await save(anabela);
+  await confirmed(anabela);
+  for (const page of [esteban, anabela]) {
+    await page.reload();
+    await badge(page, 'Anabela: Revisado');
+    await badge(page, 'Esteban: Revisado');
+    await badge(page, '2/4 · 2/4');
+  }
+  assert.deepEqual(Object.keys(card().participantProgress).sort(), ['anabela', 'esteban']);
+
+  // An old browser saved the review under the account name and another only saved the section.
+  await Promise.all([esteban, anabela].map(page => page.context().close()));
+  const original = card().participantProgress.anabela;
+  const savedAt = new Date(Date.parse(original.savedAt) + 1000).toISOString();
+  card().participantProgress.anabella = { ...original, label: 'Anabella' };
+  card().participantProgress.anabela = { label: 'Anabela', savedAt, savedBy: original.savedBy, savedByName: 'Anabella' };
+  put(key, records.get(key).payload);
+  const fer = await openUser('Fer');
+  await fer.goto(url);
+  await badge(fer, 'Anabela: Revisado');
+  await badge(fer, '2/4 · 2/4');
+  await expect(fer.getByRole('button', { name: 'Generar informe', exact: true })).toBeEnabled();
+  await review(fer);
+  await confirmed(fer);
+  await fer.reload();
+  await badge(fer, 'Fernando: Revisado');
+  await badge(fer, '3/4 · 3/4');
+  assert.deepEqual(Object.keys(card().participantProgress).sort(), ['anabela', 'esteban', 'fernando']);
+  assert.equal(card().participantProgress.anabela.reviewedAt, original.reviewedAt);
+  assert.equal(card().participantProgress.anabela.savedAt, savedAt);
+  const report = records.get(key).payload.reports.find(r => r.process === 'entradas_canet');
+  assert.deepEqual(report.parts[0].reviewers.sort(), ['Anabella', 'Esteban', 'Fer']);
+
+  // Both users review a new month from the same server revision.
+  const team = await Promise.all(['Anabella', 'Esteban'].map(openUser));
+  await Promise.all(team.map(page => page.goto(url.replace('month=12', 'month=11'))));
+  await Promise.all(team.map(page => badge(page, '0/4 · 0/4')));
+  collide = true;
+  await Promise.all(team.map(review));
+  await Promise.all(team.map(confirmed));
+  assert.ok(races > 0);
+  await Promise.all(team.map(page => page.reload()));
+  for (const page of team) {
+    await badge(page, 'Anabela: Revisado');
+    await badge(page, 'Esteban: Revisado');
+    await badge(page, '2/4 · 2/4');
+  }
+  assert.deepEqual(issues, []);
+  console.log('PASS: Entradas Canet keeps both reviews after saving and reloading');
+}
 async function testReports(openUser) {
   // A legacy dispatch must stay untouched while preparing operational reports.
   movements.push({ ...movements[0], id: 901, bodega: 'MIMEDICO', cliente: 'MIMEDICO', source: 'facturacion' });
@@ -507,6 +634,8 @@ async function testComparison(openUser) {
       page.on('pageerror', error => issues.push(error.message));
       return page;
     }
+    if (process.env.TEST_DAMAGE) return await testAssemblyDamage(openUser);
+    if (process.env.TEST_REVIEWS) return await testParticipantReviews(openUser);
     if (process.env.TEST_CORRECTIONS) return await testCorrections(openUser);
     if (process.env.TEST_COMPARISON) return await testComparison(openUser);
     if (process.env.TEST_REPORTS) return await testReports(openUser);

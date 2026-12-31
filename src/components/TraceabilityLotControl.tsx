@@ -4,7 +4,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { FileUploader, type Attachment } from './FileUploader';
 import { getDocumentAttachments, type AlbaranDocument, type AlbaranDamageEntry, type useAlbaranes } from '../hooks/useAlbaranes';
-import { damageTotals, lotBalance, masterLotKey, productKey } from '../utils/traceability';
+import { damageBoxEquivalent, damageTotals, lotBalance, masterLotKey, productKey } from '../utils/traceability';
 
 type Props = {
   lot: { productName: string; lotNumber: string; albaranNumber: string };
@@ -65,13 +65,18 @@ export function TraceabilityLotControl({
   const code = productKey(lot.productName);
   const key = masterLotKey(code, lot.lotNumber);
   const { production, shipping } = damageTotals(docs);
+  const damageLabel = (vials: number) => {
+    const equivalent = damageBoxEquivalent(vials, factor);
+    return units(vials, 'vial') + (equivalent ? ' = ' + equivalent : '');
+  };
+  const preview = +quantity > 0 ? damageBoxEquivalent(+quantity, factor) : '';
   const made = finished && confirmed != null ? confirmed : assembled;
   const balance = lotBalance(received ?? 0, factor, made ?? 0, production, shipping, finished || exhausted);
   const history = docs.flatMap(doc => doc.damageHistory.map(entry => ({ entry, doc })))
     .sort((a, b) => Date.parse(b.entry.createdAt) - Date.parse(a.entry.createdAt));
   const hasReceipt = received != null && factor > 0;
   const productionRows: SummaryRow[] = [
-    ['Daños de producción', units(production, 'vial')],
+    ['Daños de producción', damageLabel(production)],
     ['Viales aprovechables', received == null ? 'Sin cantidad' : units(balance.goodVials, 'vial')],
     ['Cajas aprovechables', hasReceipt ? boxesWithRemainder(balance.capacity, balance.goodLoose) : 'Sin datos'],
     ['Cajas ya ensambladas', units(made, 'caja')],
@@ -81,7 +86,7 @@ export function TraceabilityLotControl({
     productionRows.push(['Diferencia sin explicar', units(balance.difference, 'vial')]);
   }
   const distributionRows: SummaryRow[] = [
-    ['Daños de envío', units(shipping, 'vial')],
+    ['Daños de envío', damageLabel(shipping)],
     ['Cajas útiles del lote', made != null && factor ? units(balance.usable, 'caja') : 'Sin datos'],
     ['Stock vendible actual', exhausted ? '0 cajas' : archived ? 'Archivado' : stockError ? 'Sin confirmar'
       : sellable == null ? 'Consultando…' : units(sellable, 'caja')],
@@ -132,8 +137,9 @@ export function TraceabilityLotControl({
       });
     }
     autoTable(pdf, {
-      head: [['Fecha', 'Documento', 'Origen', 'Viales', 'Comentario', 'Registrado por']],
-      body: history.map(({ doc, entry }) => [date(entry.createdAt), doc.title, kindLabel(entry.kind), entry.quantity, entry.comment, entry.createdBy]),
+      head: [['Fecha', 'Documento', 'Origen', 'Cantidad dañada', 'Comentario', 'Registrado por']],
+      body: history.map(({ doc, entry }) => [date(entry.createdAt), doc.title, kindLabel(entry.kind), damageLabel(entry.quantity), entry.comment, entry.createdBy]),
+      styles: { fontSize: 8 },
     });
     pdf.save('Danados-' + key.replace('|', '-') + '.pdf');
   };
@@ -180,15 +186,18 @@ export function TraceabilityLotControl({
         <Download size={15} /> Descargar historial PDF
       </button>
     </div>
+    {production + shipping > 0 && <p className="font-bold tabular-nums text-teal-900">
+      Total de daños del lote · {damageLabel(production + shipping)}
+    </p>}
     <div className="grid gap-3 sm:grid-cols-2">
       {(['origen', 'envio'] as const).map(value => {
         const origin = value === 'origen';
         const Icon = origin ? Factory : Truck;
         const count = origin ? production : shipping;
         return <div key={value} className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 font-black"><Icon size={17} />{kindLabel(value)}</span>
-            <span className="text-xs font-bold">{count} {count === 1 ? 'vial' : 'viales'}</span>
+            <span className="text-sm font-bold tabular-nums text-teal-900">{damageLabel(count)}</span>
           </div>
           <p className="text-xs text-slate-600">{origin ? 'Viales que llegaron vacíos, abiertos o en mal estado.' : 'Roturas o pérdidas durante el transporte al cliente.'}</p>
           <button type="button" aria-expanded={kind === value && !editing} disabled={!!editing}
@@ -211,6 +220,9 @@ export function TraceabilityLotControl({
       <div>
         <label>Viales dañados<input autoFocus required className={field} type="number" min="1" step="1" value={quantity} onChange={e => setQuantity(e.target.value)} /></label>
         {factor > 0 && <p className="mt-1 text-xs text-slate-600">Cada caja contiene {factor} {factor === 1 ? 'vial' : 'viales'}.</p>}
+        <output className="mt-1 block font-bold tabular-nums text-teal-900">
+          {preview && <span className="inline-block rounded-lg border border-teal-200 bg-white px-2 py-1.5">Equivalencia en cajas · {preview}</span>}
+        </output>
       </div>
       <label className="sm:col-span-2">Comentario<textarea className={field} value={comment} onChange={e => setComment(e.target.value)} /></label>
       <div className="sm:col-span-2">
@@ -237,7 +249,7 @@ export function TraceabilityLotControl({
             setComment(entry.comment);
             setFiles(entry.attachments);
           }}>Editar daño</button>
-        <strong>{kindLabel(entry.kind)} · {entry.quantity} viales</strong> · {date(entry.createdAt)} · {entry.createdBy} · {doc.title}
+        <strong>{kindLabel(entry.kind)} · {damageLabel(entry.quantity)}</strong> · {date(entry.createdAt)} · {entry.createdBy} · {doc.title}
         <p className="whitespace-pre-wrap">{entry.comment}</p>
         {entry.attachments.map(file => <a key={file.url} className="mr-3 text-teal-800 underline" href={file.url} target="_blank" rel="noreferrer">{file.name}</a>)}
       </div>)}

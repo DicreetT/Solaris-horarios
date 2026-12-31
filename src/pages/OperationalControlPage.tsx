@@ -5,7 +5,7 @@ import { serviceIncidents } from '../utils/operationalCustomerService';
 import { OperationalMarketing } from '../components/OperationalMarketing';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { stampInventoryFields, mergeInventoryFields } from '../utils/inventoryDailyMerge';
-import { boxFactor, damageBoxEquivalent, productKey as traceProductKey, vialCount } from '../utils/traceability';
+import { boxFactor, damageBoxCount, damageBoxEquivalent, productKey as traceProductKey, vialCount } from '../utils/traceability';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -340,6 +340,7 @@ type LotAssemblyFinalizationEntry = {
 };
 
 const INVENTORY_CANET_LOT_FINALIZATIONS_KEY = 'inventory_canet_lot_finalizations_v1';
+const RECEIPT_DIFFERENCE = 'Diferencia albarán vs cierre Lunaris';
 const INVENTORY_STOCK_CONTROL_SNAPSHOT_KEY = 'inventory_stock_control_snapshot_v1';
 const STORAGE_HUARTE_VISUAL_STOCK_BY_LOT = 'inventory_huarte_visual_stock_by_lot_v2';
 const AUTOMATIC_DATA_TABLE_IDS = new Set([
@@ -808,6 +809,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
       {
         id: 'ensamblajes',
         title: 'Ensamblajes por producto y lote',
+        subtitle: 'Indica los daños en viales. Solar Vital y Entero Vital llevan 20 viales por caja. Los demás productos individuales llevan uno.',
         columns: [
           'Producto ensamblado',
           'Lote',
@@ -859,7 +861,7 @@ const PROCESS_DEFINITIONS: Record<ProcessKey, ProcessDefinition> = {
           'Pérdida Huarte envío (cajas)',
           'Total dañados (viales/unid.)',
           'Total pérdida (cajas)',
-          'Diferencia albarán vs cierre Lunaris',
+          RECEIPT_DIFFERENCE,
           'Cantidad final según Zoho',
           'Diferencia Zoho vs Lunaris',
           'Motivo diferencia',
@@ -1215,20 +1217,20 @@ function normalize(value: string) {
     .trim();
 }
 
+const OPERATIONAL_ALIASES = [
+  ['anabela', 'anabella'],
+  ['fernando', 'fer'],
+  ['heidy', 'heidi'],
+  ['itzi', 'itziar'],
+];
+
+function operationalAliases(label: string) {
+  const name = normalize(label);
+  return OPERATIONAL_ALIASES.find(group => group.includes(name)) || [name];
+}
+
 function userMatchesOperationalAlias(userName: string, alias: string) {
-  const normalizedAlias = normalize(alias);
-  const aliases: Record<string, string[]> = {
-    anabela: ['anabela', 'anabella'],
-    anabella: ['anabela', 'anabella'],
-    fernando: ['fernando', 'fer'],
-    fer: ['fernando', 'fer'],
-    heidy: ['heidy', 'heidi'],
-    heidi: ['heidy', 'heidi'],
-    itzi: ['itzi', 'itziar'],
-    itziar: ['itzi', 'itziar'],
-  };
-  const acceptedAliases = aliases[normalizedAlias] || [normalizedAlias];
-  return acceptedAliases.some((item) => userName.includes(item));
+  return operationalAliases(alias).some(item => userName.includes(item));
 }
 
 function safeState(state: OperationalMonthlyState | undefined | null): OperationalMonthlyState {
@@ -1326,11 +1328,17 @@ function mergeLatestInventoryStockSnapshot(
 }
 
 function mergeParticipantProgress(
+  definition: ProcessDefinition | undefined,
   base?: Record<string, ParticipantProgress>,
   incoming?: Record<string, ParticipantProgress>,
 ) {
-  const merged: Record<string, ParticipantProgress> = { ...(base || {}) };
-  for (const [key, progress] of Object.entries(incoming || {})) {
+  const merged: Record<string, ParticipantProgress> = {};
+  // Older saves used the account name (e.g. Anabella) instead of the card label (Anabela).
+  // Resolve both sources before comparing dates so one person only counts once.
+  for (const [storedKey, stored] of [...Object.entries(base || {}), ...Object.entries(incoming || {})]) {
+    const label = definition && responsibleLabelFor(definition, storedKey);
+    const key = label ? progressKey(label) : storedKey;
+    const progress = label && label !== stored.label ? { ...stored, label } : stored;
     const current = merged[key];
     if (!current) {
       merged[key] = progress;
@@ -1458,7 +1466,7 @@ function mergeOperationalControlState(remote: OperationalMonthlyState, local: Op
       ...merged,
       reportOutdated,
       attachments: mergeAttachmentsByField(older.attachments, newer.attachments),
-      participantProgress: mergeParticipantProgress(older.participantProgress, newer.participantProgress),
+      participantProgress: mergeParticipantProgress(PROCESS_DEFINITIONS[record.process], older.participantProgress, newer.participantProgress),
     });
   };
   safeRemote.records.forEach(upsertRecord);
@@ -1635,16 +1643,16 @@ function progressKey(label: string) {
   return normalize(label).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'usuario';
 }
 
-function participantLabelForCurrentUser(definition: ProcessDefinition, currentUserName: string, fallbackName: string) {
-  const labels = splitResponsibleLabels(definition);
-  const matched = labels.find((label) => currentUserName.includes(normalize(label)));
-  return matched || fallbackName || 'Usuario';
+function responsibleLabelFor(definition: ProcessDefinition, name: string) {
+  // Use exact aliases for signatures. A partial match like "fer" in another name is unsafe.
+  return splitResponsibleLabels(definition).find(label => operationalAliases(label).includes(name));
 }
 
 function progressForLabels(record: ProcessRecord | undefined, definition: ProcessDefinition) {
+  const participants = mergeParticipantProgress(definition, record?.participantProgress);
   return splitResponsibleLabels(definition).map((label) => {
     const key = progressKey(label);
-    return record?.participantProgress?.[key] || { label };
+    return participants[key] || { label };
   });
 }
 
@@ -1693,6 +1701,20 @@ function parseControlNumber(value: string) {
   if (!numeric) return null;
   const parsed = Number(numeric);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+// The first assembly table used to put both quantities in a single text field.
+function damageVialsFromCell(value: string) {
+  const match = value.trim().match(/^(\d+|\d{1,3}(?:\.\d{3})+)(?:\s+vial(?:es)?(?:\/unid\. \([\d.,]+ cajas\))?)?$/i);
+  if (!match) return null;
+  const count = parseControlNumber(match[1]);
+  return Number.isSafeInteger(count) ? count : null;
+}
+
+function isAssemblyDamageColumn(table: string, column: string) {
+  if (table === 'ensamblajes') return column === 'Cantidad dañada o perdida';
+  return (table === 'danados_ensamblaje' || table === 'ensamblajes_finalizados')
+    && (column.startsWith('Dañados ') || column === 'Total dañados (viales/unid.)');
 }
 
 function isStatusMatrix(columns: string[]) {
@@ -1947,7 +1969,8 @@ export default function OperationalControlPage() {
       userId: currentUser?.id,
       initializeIfMissing: false,
       protectFromEmptyOverwrite: true,
-      mergeBeforePersist: true,
+      // Read-only here. Merging the local { products: [] } can mask the entire damage history.
+      mergeIncomingWithLocal: false,
       preferRemoteSnapshot: true,
     },
   );
@@ -2385,11 +2408,8 @@ export default function OperationalControlPage() {
       product: string;
       lot: string;
       origin: number;
-      originBoxes: number;
       shipping: number;
-      shippingBoxes: number;
       total: number;
-      totalBoxes: number;
       documents: number;
       notes: string[];
     }>();
@@ -2401,11 +2421,8 @@ export default function OperationalControlPage() {
         product: damage.product,
         lot: damage.lot || '-',
         origin: 0,
-        originBoxes: 0,
         shipping: 0,
-        shippingBoxes: 0,
         total: 0,
-        totalBoxes: 0,
         documents: 0,
         notes: [],
       };
@@ -2421,23 +2438,13 @@ export default function OperationalControlPage() {
     });
 
     return Array.from(map.values())
-      .map((row) => {
-        const meta = productMetaByCode.get(row.product) || { mode: 'DIRECTO', vialsPerBox: 0 };
-        const divisor = boxFactor(row.product, meta.vialsPerBox) || 1;
-        return {
-          ...row,
-          originBoxes: row.origin / divisor,
-          shippingBoxes: row.shipping / divisor,
-          totalBoxes: row.total / divisor,
-        };
-      })
       .sort((a, b) => a.product.localeCompare(b.product, 'es') || a.lot.localeCompare(b.lot, 'es'));
-  }, [albaranDamageEvents, productMetaByCode, year, month]);
+  }, [albaranDamageEvents, year, month]);
   const monthlyDamageByProductLot = useMemo(() => {
-    const map = new Map<string, { total: number; totalBoxes: number }>();
+    const map = new Map<string, number>();
     damageSummaryRows.forEach((row) => {
       const key = `${row.product}::${row.lot}`;
-      map.set(key, { total: row.total, totalBoxes: row.totalBoxes });
+      map.set(key, row.total);
     });
     return map;
   }, [damageSummaryRows]);
@@ -2482,20 +2489,31 @@ export default function OperationalControlPage() {
       values[fieldKey('ensamblajes', rowLabel, 'Producto ensamblado')] = row.product;
       values[fieldKey('ensamblajes', rowLabel, 'Lote')] = row.lot;
       values[fieldKey('ensamblajes', rowLabel, 'Cantidad ensamblada en Lunaris')] = String(row.quantity);
-      values[fieldKey('ensamblajes', rowLabel, 'Cantidad dañada o perdida')] = monthlyDamage
-        ? `${formatControlQuantity(monthlyDamage.total)} viales/unid. (${formatControlQuantity(monthlyDamage.totalBoxes)} cajas)`
-        : '0';
+      values[fieldKey('ensamblajes', rowLabel, 'Cantidad dañada o perdida')] = formatControlQuantity(monthlyDamage ?? 0);
     });
+    // Derive the paired box fields from the same vials and product visible in this row.
+    const visibleAssemblyValue = (key: string) => selectedProcess === 'ensamblajes' && draftManualOverrideKeys.has(key) && draftFields[key] != null
+      ? draftFields[key] : values[key];
+    const addDamageFields = (table: string, row: string, parts: [string, number][]) => {
+      const field = (column: string) => fieldKey(table, row, column);
+      const factor = boxFactor(visibleAssemblyValue(field('Producto')));
+      const add = (vialColumn: string, boxColumn: string, quantity: number | null) => {
+        values[field(vialColumn)] = quantity == null ? '' : formatControlQuantity(quantity);
+        const vials = damageVialsFromCell(visibleAssemblyValue(field(vialColumn)));
+        const boxes = vials == null ? null : damageBoxCount(vials, factor);
+        values[field(boxColumn)] = boxes == null ? '' : formatControlQuantity(boxes);
+        return vials;
+      };
+      const counts = parts.map(([source, count]) =>
+        add(`Dañados ${source} (viales/unid.)`, `Pérdida ${source} (cajas)`, count));
+      add('Total dañados (viales/unid.)', 'Total pérdida (cajas)',
+        counts.includes(null) ? null : counts.reduce((sum, n) => sum + n, 0));
+    };
     damageSummaryRows.forEach((row) => {
       const rowLabel = `${row.product} · ${row.lot}`;
       values[fieldKey('danados_ensamblaje', rowLabel, 'Producto')] = row.product;
       values[fieldKey('danados_ensamblaje', rowLabel, 'Lote')] = row.lot;
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Dañados origen (viales/unid.)')] = formatControlQuantity(row.origin);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Pérdida origen (cajas)')] = formatControlQuantity(row.originBoxes);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Dañados envío (viales/unid.)')] = formatControlQuantity(row.shipping);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Pérdida envío (cajas)')] = formatControlQuantity(row.shippingBoxes);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Total dañados (viales/unid.)')] = formatControlQuantity(row.total);
-      values[fieldKey('danados_ensamblaje', rowLabel, 'Total pérdida (cajas)')] = formatControlQuantity(row.totalBoxes);
+      addDamageFields('danados_ensamblaje', rowLabel, [['origen', row.origin], ['envío', row.shipping]]);
       values[fieldKey('danados_ensamblaje', rowLabel, 'Documentos del historial')] = String(row.documents);
     });
     finalizedAssemblyRows.forEach((row) => {
@@ -2506,25 +2524,20 @@ export default function OperationalControlPage() {
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Cantidad albarán (viales/unid.)')] = row.albaranQuantity > 0 ? formatControlQuantity(row.albaranQuantity) : '-';
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Cantidad caja según albarán')] = row.albaranBoxes > 0 ? formatControlQuantity(row.albaranBoxes) : '-';
       values[fieldKey('ensamblajes_finalizados', rowLabel, 'Cantidad ensamblada Lunaris')] = formatControlQuantity(row.assembled);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Dañados Canet origen (viales/unid.)')] = formatControlQuantity(row.canetOrigin);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Pérdida Canet origen (cajas)')] = formatControlQuantity(row.canetOriginBoxes);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Dañados Canet envío (viales/unid.)')] = formatControlQuantity(row.canetShipping);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Pérdida Canet envío (cajas)')] = formatControlQuantity(row.canetShippingBoxes);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Dañados Huarte origen (viales/unid.)')] = formatControlQuantity(row.huarteOrigin);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Pérdida Huarte origen (cajas)')] = formatControlQuantity(row.huarteOriginBoxes);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Dañados Huarte envío (viales/unid.)')] = formatControlQuantity(row.huarteShipping);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Pérdida Huarte envío (cajas)')] = formatControlQuantity(row.huarteShippingBoxes);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Total dañados (viales/unid.)')] = formatControlQuantity(row.damageTotal);
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Total pérdida (cajas)')] = formatControlQuantity(row.damageTotalBoxes);
-      const amount = (column: string, fallback: number) => {
-        const key = fieldKey('ensamblajes_finalizados', rowLabel, column);
-        return selectedProcess === 'ensamblajes' && draftManualOverrideKeys.has(key)
-          ? parseControlNumber(draftFields[key]) ?? fallback : fallback;
-      };
-      const received = amount('Cantidad albarán (viales/unid.)', row.albaranQuantity);
-      const made = amount('Cantidad ensamblada Lunaris', row.assembled);
-      const difference = (received - row.canetOrigin - row.huarteOrigin) / (boxFactor(row.product) || 1) - made;
-      values[fieldKey('ensamblajes_finalizados', rowLabel, 'Diferencia albarán vs cierre Lunaris')] = formatControlQuantity(difference);
+      addDamageFields('ensamblajes_finalizados', rowLabel, [
+        ['Canet origen', row.canetOrigin], ['Canet envío', row.canetShipping],
+        ['Huarte origen', row.huarteOrigin], ['Huarte envío', row.huarteShipping],
+      ]);
+      const currentValue = (column: string) => visibleAssemblyValue(fieldKey('ensamblajes_finalizados', rowLabel, column));
+      const received = parseControlNumber(currentValue('Cantidad albarán (viales/unid.)'));
+      const made = parseControlNumber(currentValue('Cantidad ensamblada Lunaris'));
+      const canetOrigin = damageVialsFromCell(currentValue('Dañados Canet origen (viales/unid.)'));
+      const huarteOrigin = damageVialsFromCell(currentValue('Dañados Huarte origen (viales/unid.)'));
+      const factor = boxFactor(currentValue('Producto'));
+      // Finished boxes already passed quality control. Shipping damage comes later.
+      values[fieldKey('ensamblajes_finalizados', rowLabel, RECEIPT_DIFFERENCE)] =
+        received == null || made == null || canetOrigin == null || huarteOrigin == null || !factor
+          ? '' : formatControlQuantity((received - canetOrigin - huarteOrigin) / factor - made);
     });
     transferSummaryRows.forEach((row) => {
       const rowLabel = `${row.product} · ${row.lot} · ${row.origin} → ${row.destination}`;
@@ -2869,8 +2882,14 @@ export default function OperationalControlPage() {
         const lunaris = quantity('lunaris');
         return [row, ...table.columns.map(column => {
           const raw = value(column);
+          if (isAssemblyDamageColumn(table.id, column)) {
+            const product = value(table.id === 'ensamblajes' ? 'Producto ensamblado' : 'Producto');
+            const vials = damageVialsFromCell(raw);
+            const boxes = vials == null ? '' : damageBoxEquivalent(vials, boxFactor(product));
+            if (boxes) return formatControlQuantity(vials) + (vials === 1 ? ' vial = ' : ' viales = ') + boxes;
+          }
           if (raw === 'Otro') return value(column + '.otro') || raw;
-          if (!raw && normalize(column).includes('diferencia') && !normalize(column).includes('motivo')
+          if (!raw && column !== RECEIPT_DIFFERENCE && normalize(column).includes('diferencia') && !normalize(column).includes('motivo')
             && zoho !== null && lunaris !== null) return String(zoho - lunaris);
           return raw;
         })];
@@ -2938,19 +2957,17 @@ export default function OperationalControlPage() {
     const nextReviewed = markReviewed || draftReviewed;
     const nextStatus: StatusKey = markReviewed && draftStatus === 'pendiente' ? 'correcto' : draftStatus;
     const now = new Date().toISOString();
-    const participantLabel = participantLabelForCurrentUser(
-      activeDefinition,
-      currentUserName,
-      currentUser?.name || currentUser?.email || 'Usuario',
-    );
+    const participantLabel = responsibleLabelFor(activeDefinition, currentUserName)
+      || currentUser?.name || currentUser?.email || 'Usuario';
     const participantKey = progressKey(participantLabel);
     setState((prev) => {
       const base = safeState(prev);
       const existing = getRecord(base.records, selectedProcess, year, month);
+      const previousProgress = mergeParticipantProgress(activeDefinition, existing?.participantProgress);
       const participantProgress: Record<string, ParticipantProgress> = {
-        ...(existing?.participantProgress || {}),
+        ...previousProgress,
         [participantKey]: {
-          ...(existing?.participantProgress?.[participantKey] || { label: participantLabel }),
+          ...previousProgress[participantKey],
           label: participantLabel,
           savedAt: now,
           savedBy: currentUser?.id || '',
@@ -3881,7 +3898,7 @@ export default function OperationalControlPage() {
                           <tr className="bg-white text-xs uppercase tracking-[0.12em] text-slate-500">
                             <th className="border-b border-slate-200 px-2 py-2 text-left">Línea</th>
                             {table.columns.map((column) => (
-                              <th key={column} className="border-b border-slate-200 px-2 py-2 text-left">{column}</th>
+                              <th key={column} className="border-b border-slate-200 px-2 py-2 text-left">{table.id === 'ensamblajes' && column === 'Cantidad dañada o perdida' ? 'Daños (viales)' : column}</th>
                             ))}
                           </tr>
                         </thead>
@@ -3906,7 +3923,7 @@ export default function OperationalControlPage() {
                                     ? draftManualOverrideKeys.has(key) && hasStoredValue
                                     : hasStoredValue;
                                 const cellValue = hasManualValue ? draftFields[key] : autoValue ?? '';
-                                const isDifferenceColumn = normalizedColumn.includes('diferencia');
+                                const isDifferenceColumn = normalizedColumn.includes('diferencia') && !normalizedColumn.includes('motivo');
                                 const zohoColumn = table.columns.find((item) => normalize(item).includes('zoho'));
                                 const lunarisColumn = table.columns.find((item) => normalize(item).includes('lunaris'));
                                 const zohoKey = zohoColumn ? fieldKey(table.id, row, zohoColumn) : '';
@@ -3925,22 +3942,19 @@ export default function OperationalControlPage() {
                                       : targetHasStoredValue;
                                   return targetHasManualValue ? draftFields[targetKey] : targetAutoValue ?? '';
                                 };
+                                const damageColumn = isAssemblyDamageColumn(table.id, column);
+                                const damageVials = damageColumn ? damageVialsFromCell(cellValue) : null;
+                                const damageProduct = table.id === 'ensamblajes' ? 'Producto ensamblado' : 'Producto';
+                                const equivalent = damageVials == null ? '' : damageBoxEquivalent(damageVials,
+                                  boxFactor(valueForComparison(fieldKey(table.id, row, damageProduct))));
                                 const zohoValue = zohoColumn ? parseControlNumber(valueForComparison(zohoKey)) : null;
                                 const lunarisValue = lunarisColumn ? parseControlNumber(valueForComparison(lunarisKey)) : null;
                                 const explicitDiff = parseControlNumber(cellValue);
-                                const hasComparableValues = zohoValue !== null && lunarisValue !== null;
-                                const hasDifference = explicitDiff !== null ? explicitDiff !== 0 : hasComparableValues ? zohoValue !== lunarisValue : false;
-                                const hasMatch = explicitDiff !== null ? explicitDiff === 0 : hasComparableValues ? zohoValue === lunarisValue : false;
-                                const computedDifference = isDifferenceColumn && explicitDiff === null && hasComparableValues
-                                  ? String((zohoValue || 0) - (lunarisValue || 0))
-                                  : cellValue;
-                                const diffTone = isDifferenceColumn
-                                  ? hasDifference
-                                    ? 'bg-red-50'
-                                    : hasMatch
-                                      ? 'bg-emerald-50'
-                                      : ''
-                                  : '';
+                                const hasComparableValues = column !== RECEIPT_DIFFERENCE && zohoValue !== null && lunarisValue !== null;
+                                const difference = explicitDiff ?? (hasComparableValues ? zohoValue - lunarisValue : null);
+                                const computedDifference = explicitDiff == null && hasComparableValues ? String(difference) : cellValue;
+                                const diffTone = !isDifferenceColumn || difference == null ? ''
+                                  : difference === 0 ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700';
                                 return (
                                   <td key={column} className={`${statusMatrix ? 'min-w-[130px] text-center' : 'min-w-[140px]'} px-1.5 py-1.5 ${diffTone}`}>
                                     {statusMatrix ? (
@@ -3955,9 +3969,10 @@ export default function OperationalControlPage() {
                                         />
                                         {column}
                                       </label>
-                                    ) : isDifferenceColumn && computedDifference && !hasManualValue ? (
-                                      <div className={`min-h-9 rounded-lg border px-2 py-2 text-sm font-black ${autoValue !== undefined ? 'border-teal-100 bg-teal-50 text-teal-900' : hasDifference ? 'border-red-100 bg-red-50 text-red-700' : 'border-emerald-100 bg-emerald-50 text-emerald-800'}`}>
-                                        {computedDifference || '-'}
+                                    ) : isDifferenceColumn && !hasManualValue && (computedDifference || autoValue !== undefined) ? (
+                                      <div className={`min-h-9 rounded-lg border px-2 py-2 text-sm font-black ${diffTone}
+                                        ${difference == null ? 'border-slate-200 text-slate-500' : difference === 0 ? 'border-emerald-100' : 'border-red-200'}`}>
+                                        {computedDifference || '—'}
                                       </div>
                                     ) : renderCellInput(
                                       key,
@@ -3972,6 +3987,9 @@ export default function OperationalControlPage() {
                                       setFieldValue,
                                       activeDefinition.color.ring,
                                     )}
+                                    {equivalent && <output className="mt-1 block rounded-md bg-teal-50 px-2 py-1 text-xs font-bold tabular-nums text-teal-900">
+                                      {equivalent}
+                                    </output>}
                                     {draftFields[correctionKey(key)] && <CorrectionHistory entries={correctionHistory(draftFields, key)}
                                       active={hasManualValue} value={parseControlNumber(cellValue)} />}
                                     {table.id === 'stock' && column === 'Stock Lunaris' && hasManualValue && autoValue !== undefined && cellValue !== autoValue &&
@@ -4598,7 +4616,6 @@ function buildDamageByProductLot(
     canetShipping: number;
     huarteOrigin: number;
     huarteShipping: number;
-    total: number;
   }>();
   albaranDamageEvents.forEach((damage) => {
     const key = `${damage.product}::${damage.lot || 'SINLOTE'}`;
@@ -4607,7 +4624,6 @@ function buildDamageByProductLot(
       canetShipping: 0,
       huarteOrigin: 0,
       huarteShipping: 0,
-      total: 0,
     };
     const ownerText = normalize([damage.createdBy, damage.comment].filter(Boolean).join(' '));
     const isHuarte = ownerText.includes('huarte') || ownerText.includes('guarte') || ownerText.includes('itzi') || ownerText.includes('ichi');
@@ -4616,7 +4632,6 @@ function buildDamageByProductLot(
     else if (isHuarte) existing.huarteOrigin += damage.quantity;
     else if (isShipping) existing.canetShipping += damage.quantity;
     else existing.canetOrigin += damage.quantity;
-    existing.total += damage.quantity;
     map.set(key, existing);
   });
   return map;
@@ -4689,7 +4704,7 @@ function buildFinalizedAssemblyRows(
       const [keyProduct, keyLot] = key.split('::');
       if (keyProduct === product && operationalLotMatches(keyLot, lot)) return value;
     }
-    return { canetOrigin: 0, canetShipping: 0, huarteOrigin: 0, huarteShipping: 0, total: 0 };
+    return { canetOrigin: 0, canetShipping: 0, huarteOrigin: 0, huarteShipping: 0 };
   };
   const accumulatedFor = (product: string, lot: string) => {
     const exact = assemblyAccumulatedByLot.get(`${product}::${lot}`);
@@ -4716,25 +4731,15 @@ function buildFinalizedAssemblyRows(
       const albaranBoxes = Math.floor(albaranQuantity / damageDivisor);
       const assembled = finalized.goodBoxes ?? accumulatedFor(finalized.product, finalized.lot);
       const damage = findDamage(finalized.product, finalized.lot);
-      const damagedAsOutputUnits = damage.total / damageDivisor;
-      // The operator enters good boxes. Shipping losses occur after assembly.
-      const albaranDifference = (albaranQuantity - damage.canetOrigin - damage.huarteOrigin) / damageDivisor - assembled;
       return {
         ...finalized,
         albaranQuantity,
         albaranBoxes,
         assembled,
         canetOrigin: damage.canetOrigin,
-        canetOriginBoxes: damage.canetOrigin / damageDivisor,
         canetShipping: damage.canetShipping,
-        canetShippingBoxes: damage.canetShipping / damageDivisor,
         huarteOrigin: damage.huarteOrigin,
-        huarteOriginBoxes: damage.huarteOrigin / damageDivisor,
         huarteShipping: damage.huarteShipping,
-        huarteShippingBoxes: damage.huarteShipping / damageDivisor,
-        damageTotal: damage.total,
-        damageTotalBoxes: damagedAsOutputUnits,
-        albaranDifference,
       };
     })
     .sort((a, b) => a.finalizedAt.localeCompare(b.finalizedAt) || a.product.localeCompare(b.product, 'es') || a.lot.localeCompare(b.lot, 'es'));

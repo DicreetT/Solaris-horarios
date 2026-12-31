@@ -31,9 +31,14 @@ export function boxFactor(product: unknown, configured?: unknown) {
 }
 
 // An equivalent is a volume, not a count of complete boxes lost from stock.
+export function damageBoxCount(vials: number, factor: number) {
+  if (!Number.isSafeInteger(vials) || vials < 0 || !Number.isSafeInteger(factor) || factor <= 0) return null;
+  return vials / factor;
+}
+
 export function damageBoxEquivalent(vials: number, factor: number) {
-  if (!Number.isSafeInteger(vials) || vials < 0 || !Number.isSafeInteger(factor) || factor <= 0) return '';
-  const boxes = vials / factor;
+  const boxes = damageBoxCount(vials, factor);
+  if (boxes == null) return '';
   const whole = Math.floor(boxes);
   const loose = vials % factor;
   const label = (n: number) => n.toLocaleString('es-ES') + (n === 1 ? ' caja' : ' cajas');

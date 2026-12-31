@@ -4,7 +4,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
 import { useAlbaranes, type AlbaranDamageKind, type AlbaranDocument, type AlbaranDamageEntry, type AlbaranTag, type AlbaranProduct, getDocumentAttachments, getDocumentPrimaryAttachment, getDocumentTitle, compareDocumentLotTitlesDesc } from '../hooks/useAlbaranes';
-import { linkedDocuments, masterLotKey } from '../utils/traceability';
+import { boxFactor, damageBoxCount, damageBoxEquivalent, linkedDocuments, masterLotKey } from '../utils/traceability';
 import { SharedSaveStatus } from '../components/SharedSaveStatus';
 import { CARLOS_EMAIL, DRIVE_FOLDERS } from '../constants';
 import { FileUploader, Attachment } from '../components/FileUploader';
@@ -322,7 +322,7 @@ export function MonthlyLotReports({ products, lots }: { products: AlbaranProduct
 
     autoTable(doc, {
       startY: 76,
-      head: [['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Comentario', 'Adjuntos']],
+      head: [['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Cajas equivalentes', 'Comentario', 'Adjuntos']],
       body: monthlyDamages.length > 0
         ? monthlyDamages.map(({ product, tag, document, entry }) => [
             formatDateTime(entry.createdAt),
@@ -331,10 +331,11 @@ export function MonthlyLotReports({ products, lots }: { products: AlbaranProduct
             safePdfText(getDocumentTitle(document)),
             getDamageKindLabel(entry.kind || 'origen'),
             String(entry.quantity || 0),
+            damageBoxEquivalent(Number(entry.quantity), boxFactor(product.name)) || '—',
             safePdfText(entry.comment || '-'),
             String(entry.attachments?.length || 0),
           ])
-        : [['Sin dañados en el periodo', '', '', '', '', '', '', '']],
+        : [['Sin dañados en el periodo', '', '', '', '', '', '', '', '']],
       margin: { left: 36, right: 36 },
       styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 4, textColor: [15, 23, 42] },
       headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: 'bold' },
@@ -354,7 +355,7 @@ export function MonthlyLotReports({ products, lots }: { products: AlbaranProduct
       title: 'Lunaris · Historial de dañados del mes',
       subtitle: `Periodo: ${formatMonthKey(selectedMonth)} · Registros: ${monthlyDamages.length}`,
       fileName: `historial-danados-lunaris-${selectedMonth}.xlsx`,
-      headers: ['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Comentario', 'Adjuntos', 'Creado por'],
+      headers: ['Fecha', 'Producto', 'Etiqueta', 'Albarán', 'Tipo', 'Viales', 'Cajas equivalentes', 'Comentario', 'Adjuntos', 'Creado por'],
       rows: monthlyDamages.map(({ product, tag, document, entry }) => [
         formatDateTime(entry.createdAt),
         product.name,
@@ -362,6 +363,7 @@ export function MonthlyLotReports({ products, lots }: { products: AlbaranProduct
         getDocumentTitle(document),
         getDamageKindLabel(entry.kind || 'origen'),
         Number(entry.quantity) || 0,
+        damageBoxCount(Number(entry.quantity), boxFactor(product.name)) ?? '',
         entry.comment || '',
         entry.attachments?.length || 0,
         entry.createdBy || '',
