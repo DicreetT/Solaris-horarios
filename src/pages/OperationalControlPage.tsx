@@ -2130,12 +2130,23 @@ export default function OperationalControlPage() {
     || (needsStock && stockUnavailable)
     || (['entradas_canet', 'ensamblajes', 'atencion_cliente'].includes(selectedProcess) && (loadingTrace || traceSync.syncError))
     || (selectedProcess === 'ensamblajes' && (loadingDamages || damagesSync.syncError || loadingFinals || finalsSync.syncError));
-  const reportBlock = hasTypingCopy ? 'Revisa el borrador de esta tarjeta.' : !reportsEnabled ? 'Periodo anterior' : isFinal && !isAdmin ? 'Solo administración puede generar el informe final.'
+  const finalFieldsMissing = isFinal && (!draftFields.estado_general_mes || !draftFields.resumen_mes?.trim());
+  const draftNotice = isFinal
+    ? 'Hay un borrador del cierre de ' + monthLabel + ' de ' + year + ' en esta pestaña. Recupéralo para revisar los datos antes de guardar.'
+    : 'Revisa el borrador de esta tarjeta.';
+  const reportBlock = hasTypingCopy ? draftNotice : !reportsEnabled ? 'Periodo anterior' : isFinal && !isAdmin ? 'Solo administración puede generar el informe final.'
     : persistence.status === 'saving' ? 'Esperando el guardado…'
     : persistence.status === 'error' || persistence.syncError ? 'Confirma la sincronización antes de generar el informe.'
+    : !shared || loading ? 'Esperando los datos del equipo…'
     : sourcesUnavailable ? 'Esperando los datos de la tarjeta. Si hay un error, vuelve a cargar la página.'
     : isFinal && includedReports.length !== sectionKeys.length ? 'Genera o actualiza los informes pendientes.'
-    : isFinal && (!draftFields.estado_general_mes || !draftFields.resumen_mes?.trim()) ? 'Selecciona el estado general y escribe el resumen del mes.'
+    : finalFieldsMissing ? 'Selecciona el estado general y escribe el resumen del mes.'
+    : '';
+  const closeBlock = !isAdmin ? 'Solo administración puede cerrar el mes.'
+    : hasTypingCopy ? draftNotice
+    : persistence.status === 'error' || persistence.syncError ? 'Confirma la sincronización antes de cerrar el mes.'
+    : !shared || localPending ? 'Espera a que el servidor confirme los datos del cierre.'
+    : hasDraft ? (reportsEnabled ? 'Genera el informe final o guarda la sección para incluir tus cambios en el cierre.' : 'Guarda la sección antes de cerrar el mes.')
     : '';
   const missingAttachments = reportsEnabled ? 0 : PROCESS_ORDER.reduce((total, process) => {
     const record = getRecord(records, process, year, month);
@@ -2743,6 +2754,11 @@ export default function OperationalControlPage() {
     try { sessionStorage.removeItem(draftKey); } catch { /* The shared draft is independent. */ }
     setTypingCopy({ key: draftKey, available: false });
   };
+  const closeFields = React.useRef<HTMLElement>(null);
+  const reviewCloseFields = () => {
+    closeFields.current?.focus({ preventScroll: true });
+    closeFields.current?.scrollIntoView({ block: 'center' });
+  };
   const recoverTypingCopy = () => {
     try {
       const copy = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
@@ -2753,10 +2769,18 @@ export default function OperationalControlPage() {
       setDraftAttachments(copy.attachmentEdits || {});
       setDraftStatus(copy.statusEdit);
       setTypingCopy({ key: draftKey, available: false });
+      if (isFinal) window.requestAnimationFrame(reviewCloseFields);
     } catch {
       window.alert('No se pudo leer el borrador de esta pestaña.');
     }
   };
+
+  const recoverCloseDraft = isFinal && hasTypingCopy && isAdmin && (
+    <button type="button" onClick={recoverTypingCopy}
+      className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950 hover:bg-amber-100">
+      Recuperar y revisar el cierre
+    </button>
+  );
 
   const confirmSave = (message: string) => {
     // SharedSaveStatus offers a retry if the server doesn't acknowledge this write.
@@ -3177,11 +3201,7 @@ export default function OperationalControlPage() {
   };
 
   const closeMonth = () => {
-    if (!isAdmin || isMonthClosed) return;
-    if (hasDraft) {
-      window.alert('Guarda los cambios del cierre antes de cerrar el mes.');
-      return;
-    }
+    if (isMonthClosed || closeBlock) return;
     const confirmed = window.confirm(`¿Cerrar ${monthLabel} de ${year}? Se guardará una foto de cierre del mes.`);
     if (!confirmed) return;
     const now = new Date().toISOString();
@@ -3238,7 +3258,7 @@ export default function OperationalControlPage() {
         ].sort((a, b) => (a.year === b.year ? b.month - a.month : b.year - a.year)),
       };
     });
-    confirmSave('Cierre operativo guardado y mes bloqueado en lectura.');
+    confirmSave('Cierre operativo guardado. Se ha archivado la copia del mes.');
   };
 
   const reopenMonth = () => {
@@ -3958,8 +3978,14 @@ export default function OperationalControlPage() {
                 )}
 
                 {activeDefinition.fields && activeDefinition.fields.length > 0 && (
-                  <section className="rounded-xl border border-slate-200 bg-white p-3">
+                  <section ref={isFinal ? closeFields : undefined} tabIndex={isFinal ? -1 : undefined}
+                    className="rounded-xl border border-slate-200 bg-white p-3 focus:outline-teal-700">
                     <h3 className="mb-3 text-sm font-black uppercase tracking-[0.16em] text-slate-700">Campos de control</h3>
+                    {isFinal && reportsEnabled && isAdmin && !hasTypingCopy && (
+                      <p className="mb-3 text-sm font-semibold text-teal-900">
+                        Revisa el estado y el resumen del mes. «Generar informe final» también guarda esta sección.
+                      </p>
+                    )}
                     <div className="grid gap-3 lg:grid-cols-2">
                       {activeDefinition.fields.map((field) => {
                         const autoValue = automaticFieldValues[field.id];
@@ -4330,9 +4356,7 @@ export default function OperationalControlPage() {
                         const report = monthReports.find(r => r.process === process);
                         const ready = report && reportIsCurrent(report, recordsForMonth);
                         return <div key={process} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                          <button type="button" className="text-left font-bold hover:underline" onClick={() => {
-                            if (!hasDraft || window.confirm('Hay cambios sin guardar en el cierre. ¿Salir sin guardarlos?')) setSelectedProcess(process);
-                          }}>{def.index}. {def.title}</button>
+                          <button type="button" className="text-left font-bold hover:underline" onClick={() => selectSection(process)}>{def.index}. {def.title}</button>
                           <div className="flex flex-wrap items-center gap-2">
                             <span className={ready ? 'text-xs text-teal-800' : 'text-xs font-bold text-amber-900'}>
                               {!report ? 'Pendiente de generar' : !ready ? 'Actualizar informe' : formatDateTime(report.generatedAt)}
@@ -4343,7 +4367,7 @@ export default function OperationalControlPage() {
                       })}
                     </div>}
                     <p className="text-xs leading-5">
-                      {isFinal ? 'El informe final reúne las nueve tarjetas y este cierre. Administración puede generarlo y descargarlo desde Informes sin cerrar el mes.'
+                      {isFinal ? 'El informe final reúne las nueve tarjetas y el cierre. Al generarlo se guarda en Informes. Espera la confirmación del servidor antes de cerrar el mes.'
                         : 'Cuando termines, genera el PDF para guardar lo que ves y enviarlo al cierre común. También se genera al marcar la tarjeta como revisada.'}
                     </p>
                     {activeReport && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-100 bg-white p-3">
@@ -4364,6 +4388,10 @@ export default function OperationalControlPage() {
                         <FileCheck2 size={17} />{isFinal ? 'Generar informe final' : 'Generar informe'}
                       </button>
                       {reportBlock && <span className="text-xs font-semibold text-amber-900">{reportBlock}</span>}
+                      {recoverCloseDraft}
+                      {!hasTypingCopy && finalFieldsMissing && canEditActiveProcess && (
+                        <button type="button" className="font-bold underline" onClick={reviewCloseFields}>Ir al estado y al resumen</button>
+                      )}
                     </div>}
                     <p className="text-xs">El PDF conserva los datos del momento de generación. Si cambia el inventario u otra fuente, revisa y vuelve a generar la tarjeta afectada.</p>
                   </section>
@@ -4389,8 +4417,9 @@ export default function OperationalControlPage() {
                         <p className="text-sm font-semibold text-slate-600">
                           {isMonthClosed
                             ? `Cerrado por ${monthClosure?.closedByName || 'administración'} el ${formatDateTime(monthClosure?.closedAt)}.`
-                            : 'El cierre guarda una copia del mes. Generar el informe final y cerrar el mes son acciones independientes.'}
+                            : closeBlock || 'Al confirmar se archivará una copia de las secciones guardadas. El cierre no genera el informe final.'}
                         </p>
+                        {!isMonthClosed && hasTypingCopy && isAdmin && <div className="mt-2">{recoverCloseDraft}</div>}
                       </div>
                       {isMonthClosed ? (
                         <button
@@ -4406,7 +4435,7 @@ export default function OperationalControlPage() {
                         <button
                           type="button"
                           onClick={closeMonth}
-                          disabled={!isAdmin || !shared || localPending || hasDraft || hasTypingCopy || !!persistence.syncError}
+                          disabled={!!closeBlock}
                           className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-sm font-black text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700"
                         >
                           <Lock size={17} />

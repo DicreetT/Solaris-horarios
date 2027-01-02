@@ -514,7 +514,16 @@ async function testReports(openUser) {
     await expect.poll(()=>report(name)?.generatedAt).not.toBe(at);
     await confirmed(page);
   };
-  page.on('dialog', async dialog=>{issues.push(dialog.message());await dialog.dismiss()});
+  let expectedDialog;
+  page.on('dialog', async dialog => {
+    if (expectedDialog && dialog.type() === 'confirm' && expectedDialog.test(dialog.message())) {
+      expectedDialog = undefined;
+      await dialog.accept();
+    } else {
+      issues.push(dialog.message());
+      await dialog.dismiss();
+    }
+  });
   await go('cierre_comun');
   await expect(button('Generar informe final')).toBeDisabled();
   for (const name of names) {
@@ -544,8 +553,25 @@ async function testReports(openUser) {
   await openReport().first().click();
   await expect(reader).toContainText('Comentario entradas_canet');
   await button('Cerrar informe').click();
+  await button('Ir al estado y al resumen').click();
   await page.getByLabel('Estado general del mes').selectOption('Correcto');
   await page.getByLabel('Resumen del mes').fill('Revisión de existencias terminada');
+  // Leave the common close to regenerate Accounting and return to the same tab.
+  expectedDialog = /Los cambios sin guardar/;
+  await button('6. Contabilidad').click();
+  await generate('contabilidad');
+  await page.getByRole('button',{name:/10\. Cierre Cierre común del mes/}).click();
+  await expect(page.getByText('9 de 9 al día')).toBeVisible();
+  await expect(button('Generar informe final')).toBeDisabled();
+  await expect(button('Cerrar mes')).toBeDisabled();
+  const recovery = button('Recuperar y revisar el cierre');
+  await expect(recovery).toHaveCount(2);
+  await recovery.first().click();
+  await expect(page.getByLabel('Estado general del mes')).toHaveValue('Correcto');
+  await expect(page.getByLabel('Resumen del mes')).toHaveValue('Revisión de existencias terminada');
+  await expect(page.getByLabel('Resumen del mes')).toBeInViewport();
+  await expect(button('Cerrar mes')).toBeDisabled();
+  assert.equal(report('cierre_comun'), undefined);
   await generate('cierre_comun','Generar informe final');
   const finalReport = report('cierre_comun');
   assert.equal(finalReport.parts.length,10);
@@ -556,6 +582,20 @@ async function testReports(openUser) {
   assert.ok(JSON.stringify(finalReport).includes('Envíos a clientes del mes'));
   await page.reload();
   await expect(page.getByText(/Informe final · /)).toBeVisible();
+  await expect(button('Cerrar mes')).toBeEnabled();
+  expectedDialog = /Cerrar diciembre de 2026/i;
+  await button('Cerrar mes').click();
+  await confirmed(page);
+  await page.reload();
+  await expect(button('Reabrir mes')).toBeVisible();
+  const archive = records.get(controls).payload.operationalClosures[0];
+  assert.equal(archive.records.length,10);
+  assert.equal(archive.records.find(r => r.process === 'cierre_comun').fields.resumen_mes,'Revisión de existencias terminada');
+  assert.deepEqual(report('cierre_comun'),finalReport);
+  expectedDialog = /Reabrir diciembre de 2026/i;
+  await button('Reabrir mes').click();
+  await confirmed(page);
+  await expect(button('Cerrar mes')).toBeEnabled();
   await page.goto(origin+'/finanzas-operativas?view=informes');
   const month = page.locator('input[type=month]').first();
   await month.fill('2026-12');
@@ -584,7 +624,7 @@ async function testReports(openUser) {
   assert.ok(!JSON.stringify(report('cierre_comun')).includes('Cambio pendiente de revisar'));
   assert.deepEqual(issues,[]);
   await page.context().close();
-  console.log('PASS: nine cards, common close, monthly PDF, reload, report period, stale report');
+  console.log('PASS: nine cards, recovered draft, final report, month archive, reopening, PDF and stale report');
 }
 
 async function testCorrections(openUser) {
